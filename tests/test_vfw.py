@@ -86,6 +86,30 @@ def test_identify(vfw_bytes, expect_tier, tag):
         return 0
 
 
+def test_rejected(blob, tag):
+    """Run moria identify-only and assert NO vfw finding is reported.
+
+    The "VFW" magic is only three bytes, so a bare header match with no CRC
+    agreement must not surface. Guards against the false positives the old
+    `structural` tier produced (e.g. a "VFW" at offset 1 of unrelated flash)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        p = os.path.join(tmp, "blob.bin")
+        with open(p, "wb") as f:
+            f.write(blob)
+        r = subprocess.run([MORIA, "-j", p], capture_output=True, timeout=60)
+        if r.returncode != 0:
+            print(f"FAIL[{tag}]: moria exited", r.returncode, r.stderr.decode(errors="replace"))
+            return 1
+        j = json.loads(r.stdout)
+        vfw_findings = [f for f in j.get("findings", []) if f.get("type") == "vfw"]
+        if vfw_findings:
+            print(f"FAIL[{tag}]: vfw finding reported (tier={vfw_findings[0].get('confidence_tier')}) "
+                  f"— should have been rejected")
+            return 1
+        print(f"  PASS  VFW {tag}: correctly rejected (no finding)")
+        return 0
+
+
 def main():
     rc = 0
 
@@ -101,17 +125,36 @@ def main():
     gps_payload = bytes((i * 31 + 5) & 0xFF for i in range(1024))
     rc |= run(build_vfw(b"VFWGPSD2", gps_payload), "GPS_D2.bin", gps_payload, "gps")
 
-    # Identification tiers: verified (good CRC), consistent (bad CRC, exact EOF)
+    # Identification tiers: verified (good CRC), consistent (bad CRC, exact EOF,
+    # known component).
     rc |= test_identify(build_vfw(b"VFWMCUF1", mcu_payload), "verified", "id-verified")
 
     bad_crc = b"VFWMCUF1" + struct.pack("<II", len(mcu_payload), 0xDEADBEEF) + mcu_payload
     rc |= test_identify(bad_crc, "consistent", "id-consistent")
 
-    # Structural: bad CRC and payload does NOT span to EOF (trailing junk)
-    trailing = bad_crc + b"\xff" * 200
-    rc |= test_identify(trailing, "structural", "id-structural")
+    # CRC-32 is the sovereign gate: a good CRC identifies even when the component
+    # is not one of the four known classes (forward-compat with new component
+    # types). A 32-bit CRC match on non-VFW data is a ~2^-32 coincidence.
+    rc |= test_identify(build_vfw(b"VFWZZZ99", mcu_payload), "verified", "id-verified-unknown-comp")
 
-    # Non-printable component/variant: payload_name falls back to "payload.bin"
+    # Rejection cases — the old `structural` tier produced false positives here.
+    # 1. Bad CRC and payload does NOT span to EOF (trailing junk). Known component
+    #    MCU is not enough without the CRC or an exact EOF span.
+    rc |= test_rejected(bad_crc + b"\xff" * 200, "reject-nonspan")
+
+    # 2. Bad CRC, spans to EOF, but an UNKNOWN component class -> rejected.
+    unknown = b"VFWZZZ99" + struct.pack("<II", len(mcu_payload), 0xDEADBEEF) + mcu_payload
+    rc |= test_rejected(unknown, "reject-unknown-comp")
+
+    # 3. Regression for a "VFW" embedded at offset 1 of an unrelated blob. The
+    #    header ("DVFWU...", with a plausible payload_size=0x10000 behind it) is a
+    #    layout the old `structural` tier wrongly reported. Component (0x55 0xbb
+    #    0x67) is not a known class and nothing spans to EOF, so it must be rejected.
+    fp_blob = bytes.fromhex("4456465755bb67bd0000000100000001") + b"\x00" * 200000
+    rc |= test_rejected(fp_blob, "reject-embedded-offset1")
+
+    # Non-printable component/variant with a GOOD CRC: still verified (CRC gate),
+    # and payload_name falls back to "payload.bin".
     binmagic_payload = bytes((i * 41 + 9) & 0xFF for i in range(128))
     rc |= run(build_vfw(b"VFW\x00\x01\x02\x80\xff", binmagic_payload),
               "payload.bin", binmagic_payload, "binary-magic")
