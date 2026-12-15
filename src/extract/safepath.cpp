@@ -4,6 +4,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
@@ -11,6 +12,7 @@
 namespace ft {
 
 SafeRoot::~SafeRoot() {
+    apply_times();
     if (root_fd_ >= 0) ::close(root_fd_);
 }
 
@@ -69,7 +71,8 @@ int SafeRoot::open_parent(const std::vector<std::string>& parts, std::string& le
     return fd;
 }
 
-bool SafeRoot::write_file(const std::string& rel, const std::vector<uint8_t>& data, uint32_t mode) {
+bool SafeRoot::write_file(const std::string& rel, const std::vector<uint8_t>& data, uint32_t mode,
+                          std::optional<FileTime> mtime) {
     std::vector<std::string> parts;
     if (!split(rel, parts)) return false;
     std::string leaf;
@@ -88,10 +91,11 @@ bool SafeRoot::write_file(const std::string& rel, const std::vector<uint8_t>& da
         off += static_cast<size_t>(n);
     }
     ::close(fd);
+    if (ok && mtime) pending_times_.push_back({std::move(parts), *mtime});
     return ok;
 }
 
-bool SafeRoot::make_dir(const std::string& rel) {
+bool SafeRoot::make_dir(const std::string& rel, std::optional<FileTime> mtime) {
     std::vector<std::string> parts;
     if (!split(rel, parts)) return false;
     int fd = ::dup(root_fd_);
@@ -103,10 +107,12 @@ bool SafeRoot::make_dir(const std::string& rel) {
         fd = next;
     }
     ::close(fd);
+    if (mtime) pending_times_.push_back({std::move(parts), *mtime});
     return true;
 }
 
-bool SafeRoot::make_symlink(const std::string& rel, const std::string& target) {
+bool SafeRoot::make_symlink(const std::string& rel, const std::string& target,
+                            std::optional<FileTime> mtime) {
     if (target.find('\0') != std::string::npos) return false;
     std::vector<std::string> parts;
     if (!split(rel, parts)) return false;
@@ -117,7 +123,43 @@ bool SafeRoot::make_symlink(const std::string& rel, const std::string& target) {
     ::unlinkat(dir_fd, leaf.c_str(), 0);
     int rc = ::symlinkat(target.c_str(), dir_fd, leaf.c_str());
     ::close(dir_fd);
+    if (rc == 0 && mtime) pending_times_.push_back({std::move(parts), *mtime});
     return rc == 0;
+}
+
+void SafeRoot::set_time(const std::string& rel, FileTime t) {
+    std::vector<std::string> parts;
+    if (!split(rel, parts)) return;
+    pending_times_.push_back({std::move(parts), t});
+}
+
+void SafeRoot::apply_times() {
+    if (root_fd_ < 0 || pending_times_.empty()) return;
+    // Deepest first, so stamping an entry never disturbs an already-stamped
+    // parent. Stable, so a path recorded twice ends with its last value.
+    std::stable_sort(pending_times_.begin(), pending_times_.end(),
+                     [](const PendingTime& a, const PendingTime& b) {
+                         return a.parts.size() > b.parts.size();
+                     });
+    for (const auto& p : pending_times_) {
+        // Walk existing directories only (no creation), refusing symlinked
+        // components, then stamp the leaf without following it.
+        int fd = ::dup(root_fd_);
+        for (size_t i = 0; fd >= 0 && i + 1 < p.parts.size(); ++i) {
+            int next = ::openat(fd, p.parts[i].c_str(),
+                                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            ::close(fd);
+            fd = next;
+        }
+        if (fd < 0) continue;
+        struct timespec ts[2];
+        ts[0].tv_sec = static_cast<time_t>(p.t.sec);
+        ts[0].tv_nsec = p.t.nsec < 1000000000u ? static_cast<long>(p.t.nsec) : 0;
+        ts[1] = ts[0];
+        ::utimensat(fd, p.parts.back().c_str(), ts, AT_SYMLINK_NOFOLLOW);
+        ::close(fd);
+    }
+    pending_times_.clear();
 }
 
 }  // namespace ft

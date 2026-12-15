@@ -10,6 +10,7 @@
 #include "extract/tar.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -90,6 +91,32 @@ std::string pax_value(const Reader& r, size_t off, uint64_t size, const std::str
     return {};
 }
 
+// Parse a pax "mtime" value ("<sec>[.<frac>]", sec may be negative).
+std::optional<FileTime> pax_mtime(const std::string& v) {
+    if (v.empty()) return std::nullopt;
+    size_t i = 0;
+    bool neg = false;
+    if (v[0] == '-') { neg = true; i = 1; }
+    int64_t sec = 0;
+    size_t digits = 0;
+    for (; i < v.size() && v[i] >= '0' && v[i] <= '9'; ++i, ++digits) {
+        if (sec > (INT64_MAX - 9) / 10) return std::nullopt;
+        sec = sec * 10 + (v[i] - '0');
+    }
+    if (digits == 0) return std::nullopt;
+    uint32_t nsec = 0;
+    if (i < v.size() && v[i] == '.') {
+        uint32_t scale = 100000000;
+        for (++i; i < v.size() && v[i] >= '0' && v[i] <= '9' && scale; ++i, scale /= 10)
+            nsec += static_cast<uint32_t>(v[i] - '0') * scale;
+    }
+    if (neg) {
+        sec = -sec;
+        if (nsec) { --sec; nsec = 1000000000u - nsec; }
+    }
+    return FileTime{sec, nsec};
+}
+
 }  // namespace
 
 bool extract_tar(const Reader& r, const Finding& f, SafeRoot& root, const std::string& subdir,
@@ -109,6 +136,7 @@ bool extract_tar(const Reader& r, const Finding& f, SafeRoot& root, const std::s
     std::string long_name;      // pending GNU 'L' long name for the next entry
     std::string pax_path;       // pending pax "path=" for the next entry
     std::string pax_linkpath;   // pending pax "linkpath=" for the next entry
+    std::optional<FileTime> pax_time;  // pending pax "mtime=" for the next entry
 
     while (pos + BLOCK <= end) {
         if (entries++ > MAX_ENTRIES) { truncated = true; break; }
@@ -137,6 +165,7 @@ bool extract_tar(const Reader& r, const Finding& f, SafeRoot& root, const std::s
             std::string lp = pax_value(r, data_off, size, "linkpath");
             if (!p.empty()) pax_path = p;
             if (!lp.empty()) pax_linkpath = lp;
+            if (auto t = pax_mtime(pax_value(r, data_off, size, "mtime"))) pax_time = t;
             pos = data_off + padded;
             continue;
         }
@@ -151,6 +180,9 @@ bool extract_tar(const Reader& r, const Finding& f, SafeRoot& root, const std::s
         std::string pax_link = pax_linkpath;
         pax_path.clear();
         pax_linkpath.clear();
+        std::optional<FileTime> mtime = pax_time;
+        pax_time.reset();
+        if (!mtime) mtime = FileTime{static_cast<int64_t>(octal_at(r, pos + 136, 12)), 0};
         if (name.empty()) {
             std::string prefix = read_cstr(r, pos + 345, 155);
             name = read_cstr(r, pos, 100);
@@ -162,15 +194,15 @@ bool extract_tar(const Reader& r, const Finding& f, SafeRoot& root, const std::s
             const std::string full = subdir + "/" + name;
             const uint32_t mode = static_cast<uint32_t>(octal_at(r, pos + 100, 8)) & 0777;
             if (typeflag == '5') {  // directory
-                if (root.make_dir(full)) out.dirs++;
+                if (root.make_dir(full, mtime)) out.dirs++;
             } else if (typeflag == '2') {  // symlink
                 std::string target = !pax_link.empty() ? pax_link : read_cstr(r, pos + 157, 100);
-                if (!target.empty() && root.make_symlink(full, target)) out.symlinks++;
+                if (!target.empty() && root.make_symlink(full, target, mtime)) out.symlinks++;
             } else if (typeflag == '0' || typeflag == '\0' || typeflag == '7') {  // regular
                 auto d = r.bytes(data_off, static_cast<size_t>(size));
                 if (d) {
                     std::vector<uint8_t> data(d->begin(), d->end());
-                    if (root.write_file(full, data, mode)) {
+                    if (root.write_file(full, data, mode, mtime)) {
                         out.files++;
                         out.bytes += data.size();
                     } else {

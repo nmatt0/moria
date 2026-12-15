@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "extract/decompress.hpp"
+#include "extract/filetime.hpp"
 #include "extract/safepath.hpp"
 
 namespace ft {
@@ -55,6 +56,41 @@ void apply_zip64(const Reader& r, uint64_t extra_off, uint16_t extra_len, uint64
         }
         p += 4 + *sz;
     }
+}
+
+// Entry modification time. Prefers a UTC timestamp from an extra field (Info-ZIP
+// extended timestamp 0x5455, then NTFS 0x000a, then old Info-ZIP Unix 0x5855)
+// over the DOS date/time in the header, which is zone-less local time.
+std::optional<FileTime> entry_mtime(const Reader& r, uint64_t extra_off, uint16_t extra_len,
+                                    uint16_t dos_time, uint16_t dos_date) {
+    std::optional<FileTime> ntfs, unix_old;
+    uint64_t p = extra_off;
+    const uint64_t end = extra_off + extra_len;
+    while (p + 4 <= end) {
+        auto id = u16(r, p);
+        auto sz = u16(r, p + 2);
+        if (!id || !sz) break;
+        const uint64_t q = p + 4;
+        const uint64_t fend = std::min<uint64_t>(end, q + *sz);
+        if (*id == 0x5455 && q + 5 <= fend) {  // UT: flags, then mtime when bit 0 set
+            auto flags = r.at<uint8_t>(q, Endian::Little);
+            auto mt = u32(r, q + 1);
+            if (flags && (*flags & 1) && mt)
+                return FileTime{static_cast<int64_t>(static_cast<int32_t>(*mt)), 0};
+        } else if (*id == 0x000a && q + 4 + 4 + 8 <= fend) {  // NTFS: reserved, tag 1 = m/a/c
+            auto tag = u16(r, q + 4);
+            auto tsz = u16(r, q + 6);
+            if (tag && tsz && *tag == 1 && *tsz >= 8)
+                if (auto mt = u64(r, q + 8)) ntfs = windows_to_filetime(*mt);
+        } else if (*id == 0x5855 && q + 8 <= fend) {  // UX: atime, mtime
+            if (auto mt = u32(r, q + 4))
+                unix_old = FileTime{static_cast<int64_t>(static_cast<int32_t>(*mt)), 0};
+        }
+        p += 4 + *sz;
+    }
+    if (ntfs) return ntfs;
+    if (unix_old) return unix_old;
+    return dos_to_filetime(dos_date, dos_time);
 }
 
 // Locate the End Of Central Directory record (scan back from EOF for PK\5\6).
@@ -112,6 +148,8 @@ bool extract_zip(const Reader& r, const Finding& f, SafeRoot& root, const std::s
         if (seen++ > MAX_MEMBERS) { truncated = true; break; }
         auto flags = u16(r, pos + 8);
         auto method = u16(r, pos + 10);
+        auto dos_time = u16(r, pos + 12);
+        auto dos_date = u16(r, pos + 14);
         auto comp32 = u32(r, pos + 20);
         auto uncomp32 = u32(r, pos + 24);
         auto namelen = u16(r, pos + 28);
@@ -120,13 +158,14 @@ bool extract_zip(const Reader& r, const Finding& f, SafeRoot& root, const std::s
         auto ext_attrs = u32(r, pos + 38);
         auto local_off32 = u32(r, pos + 42);
         if (!flags || !method || !comp32 || !uncomp32 || !namelen || !extralen || !commentlen ||
-            !ext_attrs || !local_off32)
+            !ext_attrs || !local_off32 || !dos_time || !dos_date)
             break;
 
         std::string name;
         if (auto nb = r.bytes(pos + 46, *namelen)) name.assign(nb->begin(), nb->end());
         uint64_t uncomp = *uncomp32, comp = *comp32, local_off = *local_off32;
         apply_zip64(r, pos + 46 + *namelen, *extralen, uncomp, comp, local_off);
+        const auto mtime = entry_mtime(r, pos + 46 + *namelen, *extralen, *dos_time, *dos_date);
         const uint64_t next = pos + 46 + *namelen + *extralen + *commentlen;
         pos = next;
 
@@ -138,7 +177,7 @@ bool extract_zip(const Reader& r, const Finding& f, SafeRoot& root, const std::s
         if (is_dir) {
             std::string d = full;
             if (!d.empty() && d.back() == '/') d.pop_back();
-            if (root.make_dir(d)) out.dirs++;
+            if (root.make_dir(d, mtime)) out.dirs++;
             continue;
         }
         if (*flags & FLAG_ENCRYPTED) {
@@ -181,11 +220,11 @@ bool extract_zip(const Reader& r, const Finding& f, SafeRoot& root, const std::s
         if ((mode & S_IFMT_) == S_IFLNK_) {
             std::string target(data.begin(), data.end());
             if (auto z = target.find('\0'); z != std::string::npos) target.resize(z);
-            if (!target.empty() && root.make_symlink(full, target)) out.symlinks++;
+            if (!target.empty() && root.make_symlink(full, target, mtime)) out.symlinks++;
             continue;
         }
         const uint32_t perms = (mode & 0777) ? (mode & 0777) : 0644;
-        if (root.write_file(full, data, perms)) {
+        if (root.write_file(full, data, perms, mtime)) {
             out.files++;
             out.bytes += data.size();
         } else {

@@ -290,6 +290,7 @@ if(Python3_Interpreter_FOUND)
     test_upx_extract
     test_carve
     test_deobf
+    test_mtime
   )
   foreach(_t IN LISTS _moria_py_tests)
     add_test(
