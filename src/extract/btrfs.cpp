@@ -103,6 +103,7 @@ constexpr uint64_t BG_STRIPED = BG_RAID0 | BG_RAID10 | BG_RAID5 | BG_RAID6;
 struct Inode {
     uint16_t mode = 0;
     uint64_t size = 0;
+    std::optional<FileTime> mtime;  // btrfs_timespec mtime @136 (sec u64, nsec u32)
 };
 
 struct DirEnt {
@@ -280,6 +281,8 @@ void collect_fs_item(Ctx& c, Subvol& sv, uint64_t objectid, uint8_t type, uint64
         Inode n;
         n.size = g64(data, 16);
         n.mode = static_cast<uint16_t>(g32(data, 52));
+        if (data.size() >= 148)
+            n.mtime = FileTime{static_cast<int64_t>(g64(data, 136)), g32(data, 144)};
         sv.inodes[objectid] = n;
     } else if (type == DIR_INDEX_KEY) {
         // one btrfs_dir_item: location(17), transid(8), data_len(2)@25, name_len(2)@27,
@@ -436,6 +439,9 @@ void reconstruct_dir(Ctx& c, const Subvol& sv, std::set<uint64_t>& stack, uint64
                      const std::string& rel, size_t depth) {
     if (depth > MAX_DEPTH) { c.truncated = true; return; }
     if (!stack.insert(ino).second) return;
+    // Stamp this directory (subvolume roots included) from its own inode item.
+    if (auto self = sv.inodes.find(ino); self != sv.inodes.end() && self->second.mtime)
+        c.root.set_time(rel.empty() ? c.subdir : c.subdir + "/" + rel, *self->second.mtime);
     auto it = sv.children.find(ino);
     if (it != sv.children.end()) {
         for (const DirEnt& e : it->second) {
@@ -451,6 +457,8 @@ void reconstruct_dir(Ctx& c, const Subvol& sv, std::set<uint64_t>& stack, uint64
             auto ino_it = sv.inodes.find(e.child);
             const uint16_t mode = ino_it != sv.inodes.end() ? ino_it->second.mode : 0;
             const uint64_t sz = ino_it != sv.inodes.end() ? ino_it->second.size : 0;
+            const std::optional<FileTime> mt =
+                ino_it != sv.inodes.end() ? ino_it->second.mtime : std::nullopt;
             const bool is_dir = e.ftype == FT_DIR || (mode & S_IFMT_) == S_IFDIR_;
             const bool is_lnk = e.ftype == FT_SYMLINK || (mode & S_IFMT_) == S_IFLNK_;
             if (is_dir) {
@@ -459,12 +467,12 @@ void reconstruct_dir(Ctx& c, const Subvol& sv, std::set<uint64_t>& stack, uint64
             } else if (is_lnk) {
                 std::string target = read_symlink(c, sv, e.child, sz);
                 if (!target.empty() && target.find('\0') == std::string::npos &&
-                    c.root.make_symlink(full, target))
+                    c.root.make_symlink(full, target, mt))
                     c.out.symlinks++;
             } else {
                 std::vector<uint8_t> data;
                 build_file(c, sv, e.child, sz, data);
-                if (c.root.write_file(full, data, 0644)) {
+                if (c.root.write_file(full, data, 0644, mt)) {
                     c.out.files++;
                     c.out.bytes += data.size();
                 }

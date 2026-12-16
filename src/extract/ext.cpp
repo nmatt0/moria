@@ -65,6 +65,7 @@ struct Inode {
     uint64_t size = 0;
     uint32_t flags = 0;
     uint64_t blocks512 = 0;    // i_blocks in 512-byte units (fast-symlink test)
+    FileTime mtime;            // i_mtime, widened by i_mtime_extra on large inodes
     uint8_t iblock[60] = {0};  // i_block[15] area: extent root or block pointers
 };
 
@@ -179,6 +180,22 @@ bool read_inode(Ctx& c, uint32_t ino, Inode& out) {
     out.size = *size_lo;
     if ((*mode & S_IFMT) == S_IFREG && size_hi) out.size |= uint64_t(*size_hi) << 32;
     std::memcpy(out.iblock, ib->data(), 60);
+    // i_mtime is a signed 32-bit second count. Large (ext4) inodes add
+    // i_mtime_extra when i_extra_isize covers it: low 2 bits extend the epoch,
+    // the rest is nanoseconds (same decode as the kernel's ext4_decode_extra_time).
+    out.mtime = FileTime{};
+    if (auto mt = rd32(c.r, ioff + 0x10)) {
+        out.mtime.sec = static_cast<int32_t>(*mt);
+        if (c.sb.inode_size > 128) {
+            auto extra_isize = rd16(c.r, ioff + 0x80);
+            if (extra_isize && 0x80u + *extra_isize >= 0x8cu) {
+                if (auto mx = rd32(c.r, ioff + 0x88)) {
+                    out.mtime.sec += static_cast<int64_t>(*mx & 3) << 32;
+                    out.mtime.nsec = *mx >> 2;
+                }
+            }
+        }
+    }
     return true;
 }
 
@@ -344,7 +361,7 @@ void handle_entry(Ctx& c, uint32_t child_ino, const std::string& name, const std
     const uint16_t type = in.mode & S_IFMT;
 
     if (type == S_IFDIR) {
-        if (c.root.make_dir(full)) c.out.dirs++;
+        if (c.root.make_dir(full, in.mtime)) c.out.dirs++;
         walk_dir(c, child_ino, child_rel, depth + 1);
     } else if (type == S_IFLNK) {
         std::string target;
@@ -357,11 +374,11 @@ void handle_entry(Ctx& c, uint32_t child_ino, const std::string& name, const std
             target.assign(buf.begin(), buf.end());
         }
         if (auto z = target.find('\0'); z != std::string::npos) target.resize(z);
-        if (!target.empty() && c.root.make_symlink(full, target)) c.out.symlinks++;
+        if (!target.empty() && c.root.make_symlink(full, target, in.mtime)) c.out.symlinks++;
     } else if (type == S_IFREG) {
         std::vector<uint8_t> data;
         read_content(c, in, MAX_FILE_BYTES, data);
-        if (c.root.write_file(full, data, in.mode & 0777)) {
+        if (c.root.write_file(full, data, in.mode & 0777, in.mtime)) {
             c.out.files++;
             c.out.bytes += data.size();
         } else {
@@ -417,6 +434,8 @@ bool extract_ext(const Reader& r, const Finding& f, SafeRoot& root, const std::s
         return true;
     }
     walk_dir(c, ROOT_INO, "", 0);
+    Inode root_in;
+    if (read_inode(c, ROOT_INO, root_in)) root.set_time(subdir, root_in.mtime);
     out.status = c.truncated ? "partial" : "ok";
     return true;
 }

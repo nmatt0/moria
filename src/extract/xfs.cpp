@@ -112,6 +112,7 @@ struct Inode {
     uint8_t forkoff = 0;      // in 8-byte units; 0 = no attr fork
     uint64_t data_off = 0;    // absolute offset of the data fork (literal area)
     uint64_t data_bytes = 0;  // size of the data fork within the literal area
+    std::optional<FileTime> mtime;  // di_mtime @40
 };
 
 std::optional<Inode> read_inode(Ctx& c, uint64_t ino) {
@@ -145,6 +146,20 @@ std::optional<Inode> read_inode(Ctx& c, uint64_t ino) {
     const uint64_t literal = ((*ver)[0] >= 3) ? 176 : 100;
     n.data_off = io + literal;
     n.data_bytes = n.forkoff ? uint64_t(n.forkoff) * 8 : (c.sb.inodesize - literal);
+    // di_mtime: signed 32-bit seconds + 32-bit nanoseconds, or with the v3
+    // BIGTIME inode flag (di_flags2 @120 bit 3) one u64 of nanoseconds counted
+    // from 1901-12-13T20:45:52Z (the old signed-32 minimum), as the kernel reads it.
+    auto flags2 = ((*ver)[0] >= 3) ? u64(c.r, io + 120) : std::optional<uint64_t>(0);
+    if (flags2 && (*flags2 & 0x8)) {
+        if (auto t = u64(c.r, io + 40)) {
+            n.mtime = FileTime{static_cast<int64_t>(*t / 1000000000ULL) - (int64_t(1) << 31),
+                               static_cast<uint32_t>(*t % 1000000000ULL)};
+        }
+    } else {
+        auto sec = u32(c.r, io + 40);
+        auto nsec = u32(c.r, io + 44);
+        if (sec && nsec) n.mtime = FileTime{static_cast<int32_t>(*sec), *nsec};
+    }
     return n;
 }
 
@@ -363,7 +378,8 @@ void walk(Ctx& c, uint64_t ino, const std::string& rel, size_t depth) {
     const std::string full = c.subdir + (rel.empty() ? "" : "/" + rel);
 
     if (type == S_IFDIR_) {
-        if (!rel.empty()) c.root.make_dir(full), c.out.dirs++;
+        if (!rel.empty()) c.root.make_dir(full, n.mtime), c.out.dirs++;
+        else if (n.mtime) c.root.set_time(full, *n.mtime);
         if (n.format == FMT_LOCAL) walk_shortform_dir(c, n, rel, depth);
         else walk_block_dir(c, n, rel, depth);
     } else if (type == S_IFLNK_) {
@@ -379,7 +395,7 @@ void walk(Ctx& c, uint64_t ino, const std::string& rel, size_t depth) {
             target.assign(data.begin(), data.end());
         }
         if (!target.empty() && target.find('\0') == std::string::npos &&
-            c.root.make_symlink(full, target))
+            c.root.make_symlink(full, target, n.mtime))
             c.out.symlinks++;
     } else if (type == S_IFREG_) {
         std::vector<uint8_t> data;
@@ -392,7 +408,7 @@ void walk(Ctx& c, uint64_t ino, const std::string& rel, size_t depth) {
             collect_extents(c, n, exts);
             read_file_data(c, exts, n.size, data);
         }
-        if (c.root.write_file(full, data, 0644)) {
+        if (c.root.write_file(full, data, 0644, n.mtime)) {
             c.out.files++;
             c.out.bytes += data.size();
         }

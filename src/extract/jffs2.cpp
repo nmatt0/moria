@@ -69,6 +69,7 @@ struct InodeInfo {
     uint32_t newest = 0;   // highest inode-node version seen
     uint32_t mode = 0;
     uint32_t isize = 0;
+    std::optional<uint32_t> mtime;  // from the newest-version inode node
     std::vector<DataNode> data;
 };
 
@@ -186,6 +187,7 @@ void scan_nodes(Ctx& c) {
             auto version = r32(c, pos + 16);
             auto mode = r32(c, pos + 20);
             auto isize = r32(c, pos + 28);
+            auto mtime = r32(c, pos + 36);
             auto doff = r32(c, pos + 44);
             auto csize = r32(c, pos + 48);
             auto dsize = r32(c, pos + 52);
@@ -196,6 +198,7 @@ void scan_nodes(Ctx& c) {
                     in.newest = *version;
                     in.mode = *mode;
                     in.isize = *isize;
+                    in.mtime = mtime;
                 }
                 if (*dsize && pos + 68 + *csize <= pos + *totlen) {
                     in.data.push_back({*version, *doff, *csize, *dsize, (*compr)[0],
@@ -269,20 +272,22 @@ void write_inode(Ctx& c, uint32_t ino, const std::string& rel) {
     const InodeInfo& info = it->second;
     const uint32_t type = info.mode & S_IFMT;
     const std::string full = c.subdir + "/" + rel;
+    std::optional<FileTime> mtime;
+    if (info.mtime) mtime = FileTime{static_cast<int64_t>(*info.mtime), 0};
 
     if (type == S_IFDIR) {
-        if (c.root.make_dir(full)) c.out.dirs++;
+        if (c.root.make_dir(full, mtime)) c.out.dirs++;
     } else if (type == S_IFLNK) {
         std::vector<uint8_t> content;
         if (build_content(c, info, content)) {
             std::string target(content.begin(), content.end());
             if (auto z = target.find('\0'); z != std::string::npos) target.resize(z);
-            if (!target.empty() && c.root.make_symlink(full, target)) c.out.symlinks++;
+            if (!target.empty() && c.root.make_symlink(full, target, mtime)) c.out.symlinks++;
         }
     } else if (type == S_IFREG) {
         std::vector<uint8_t> content;
         if (build_content(c, info, content)) {
-            if (c.root.write_file(full, content, info.mode & 0777)) {
+            if (c.root.write_file(full, content, info.mode & 0777, mtime)) {
                 c.out.files++;
                 c.out.bytes += content.size();
             } else {

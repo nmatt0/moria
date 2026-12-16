@@ -147,6 +147,7 @@ bool ce_rom_modules(const Reader& r, size_t base, const CeRomHeader& h,
         auto u32 = [&](size_t o) { return r.at<uint32_t>(e + o, Endian::Little).value_or(0); };
         CeModule m;
         m.attr = u32(0x00);
+        m.filetime = r.at<uint64_t>(e + 0x04, Endian::Little).value_or(0);
         m.size = u32(0x0c);
         const uint32_t name_ptr = u32(0x10);
         m.e32 = u32(0x14);
@@ -170,6 +171,7 @@ bool ce_rom_files(const Reader& r, size_t base, const CeRomHeader& h, std::vecto
         auto u32 = [&](size_t o) { return r.at<uint32_t>(e + o, Endian::Little).value_or(0); };
         CeFile f;
         f.attr = u32(0x00);
+        f.filetime = r.at<uint64_t>(e + 0x04, Endian::Little).value_or(0);
         f.real = u32(0x0c);
         f.comp = u32(0x10);
         const uint32_t name_ptr = u32(0x14);

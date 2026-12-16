@@ -43,20 +43,30 @@ def item_head(dir_id, objectid, offset, itype, v2, ilen, iloc, u16=0):
     return key(dir_id, objectid, offset, itype, v2) + struct.pack("<HHHH", u16, ilen, iloc, ver)
 
 
-def sd_v2(mode, size):
+# Deterministic per-object mtime, so extraction can be checked for preserving it.
+MTIME_BASE = 1500000000
+
+
+def obj_mtime(objectid):
+    return MTIME_BASE + objectid * 1000
+
+
+def sd_v2(mode, size, mtime=0):
     b = bytearray(44)
     struct.pack_into("<H", b, 0, mode)        # sd_mode
     struct.pack_into("<I", b, 4, 1)           # sd_nlink
     struct.pack_into("<Q", b, 8, size)        # sd_size
+    struct.pack_into("<I", b, 28, mtime)      # sd_mtime
     struct.pack_into("<I", b, 36, (size + BS - 1) // BS)  # sd_blocks (cosmetic)
     return bytes(b)
 
 
-def sd_v1(mode, size):
+def sd_v1(mode, size, mtime=0):
     b = bytearray(32)
     struct.pack_into("<H", b, 0, mode)        # sd_mode
     struct.pack_into("<H", b, 2, 1)           # sd_nlink
     struct.pack_into("<I", b, 8, size)        # sd_size
+    struct.pack_into("<I", b, 16, mtime)      # sd_mtime
     struct.pack_into("<I", b, 28, 0xFFFFFFFF)  # sd_first_direct_byte (no tail marker)
     return bytes(b)
 
@@ -183,23 +193,23 @@ def build_36():
 
     # Leaf A: root SD + root dir item + small SD/direct + big SD/indirect/tail
     leafA_items = [
-        ({"dir_id": 1, "objectid": 2, "offset": 0, "itype": T_SD, "v2": V2}, sd_v2(S_IFDIR | 0o755, len(rbody))),
+        ({"dir_id": 1, "objectid": 2, "offset": 0, "itype": T_SD, "v2": V2}, sd_v2(S_IFDIR | 0o755, len(rbody), obj_mtime(2))),
         ({"dir_id": 1, "objectid": 2, "offset": 1, "itype": T_DIRENTRY, "v2": False, "u16": rcnt}, rbody),
-        ({"dir_id": 2, "objectid": 3, "offset": 0, "itype": T_SD, "v2": V2}, sd_v2(S_IFREG | 0o644, 6)),
+        ({"dir_id": 2, "objectid": 3, "offset": 0, "itype": T_SD, "v2": V2}, sd_v2(S_IFREG | 0o644, 6, obj_mtime(3))),
         ({"dir_id": 2, "objectid": 3, "offset": 1, "itype": T_DIRECT, "v2": V2}, b"hello\n"),
-        ({"dir_id": 2, "objectid": 4, "offset": 0, "itype": T_SD, "v2": V2}, sd_v2(S_IFREG | 0o644, len(big))),
+        ({"dir_id": 2, "objectid": 4, "offset": 0, "itype": T_SD, "v2": V2}, sd_v2(S_IFREG | 0o644, len(big), obj_mtime(4))),
         ({"dir_id": 2, "objectid": 4, "offset": 1, "itype": T_INDIRECT, "v2": V2}, struct.pack("<II", DA, DB)),
         ({"dir_id": 2, "objectid": 4, "offset": 2 * BS + 1, "itype": T_DIRECT, "v2": V2}, tail),
     ]
     # Leaf B: sparse SD/indirect(hole) + link SD/direct + sub SD/dir + nested SD/direct
     leafB_items = [
-        ({"dir_id": 2, "objectid": 5, "offset": 0, "itype": T_SD, "v2": V2}, sd_v2(S_IFREG | 0o644, len(sparse))),
+        ({"dir_id": 2, "objectid": 5, "offset": 0, "itype": T_SD, "v2": V2}, sd_v2(S_IFREG | 0o644, len(sparse), obj_mtime(5))),
         ({"dir_id": 2, "objectid": 5, "offset": 1, "itype": T_INDIRECT, "v2": V2}, struct.pack("<II", 0, DD)),
-        ({"dir_id": 2, "objectid": 6, "offset": 0, "itype": T_SD, "v2": V2}, sd_v2(S_IFLNK | 0o777, len("small.txt"))),
+        ({"dir_id": 2, "objectid": 6, "offset": 0, "itype": T_SD, "v2": V2}, sd_v2(S_IFLNK | 0o777, len("small.txt"), obj_mtime(6))),
         ({"dir_id": 2, "objectid": 6, "offset": 1, "itype": T_DIRECT, "v2": V2}, b"small.txt"),
-        ({"dir_id": 2, "objectid": 7, "offset": 0, "itype": T_SD, "v2": V2}, sd_v2(S_IFDIR | 0o755, len(sbody))),
+        ({"dir_id": 2, "objectid": 7, "offset": 0, "itype": T_SD, "v2": V2}, sd_v2(S_IFDIR | 0o755, len(sbody), obj_mtime(7))),
         ({"dir_id": 2, "objectid": 7, "offset": 1, "itype": T_DIRENTRY, "v2": False, "u16": scnt}, sbody),
-        ({"dir_id": 7, "objectid": 8, "offset": 0, "itype": T_SD, "v2": V2}, sd_v2(S_IFREG | 0o644, len("nested\n"))),
+        ({"dir_id": 7, "objectid": 8, "offset": 0, "itype": T_SD, "v2": V2}, sd_v2(S_IFREG | 0o644, len("nested\n"), obj_mtime(8))),
         ({"dir_id": 7, "objectid": 8, "offset": 1, "itype": T_DIRECT, "v2": V2}, b"nested\n"),
     ]
     place(img, SB, superblock(nblocks, ROOT, b"ReIsEr2Fs", 3))
@@ -234,13 +244,13 @@ def build_35():
     inner = b"inner-content-0123456789\n"
 
     items = [
-        ({"dir_id": 1, "objectid": 2, "offset": 0, "itype": T_SD, "v2": False}, sd_v1(S_IFDIR | 0o755, len(rbody))),
+        ({"dir_id": 1, "objectid": 2, "offset": 0, "itype": T_SD, "v2": False}, sd_v1(S_IFDIR | 0o755, len(rbody), obj_mtime(2))),
         ({"dir_id": 1, "objectid": 2, "offset": 1, "itype": T_DIRENTRY, "v2": False, "u16": rcnt}, rbody),
-        ({"dir_id": 2, "objectid": 3, "offset": 0, "itype": T_SD, "v2": False}, sd_v1(S_IFREG | 0o600, len(b"abc\n"))),
+        ({"dir_id": 2, "objectid": 3, "offset": 0, "itype": T_SD, "v2": False}, sd_v1(S_IFREG | 0o600, len(b"abc\n"), obj_mtime(3))),
         ({"dir_id": 2, "objectid": 3, "offset": 1, "itype": T_DIRECT, "v2": False}, b"abc\n"),
-        ({"dir_id": 2, "objectid": 4, "offset": 0, "itype": T_SD, "v2": False}, sd_v1(S_IFDIR | 0o755, len(dbody))),
+        ({"dir_id": 2, "objectid": 4, "offset": 0, "itype": T_SD, "v2": False}, sd_v1(S_IFDIR | 0o755, len(dbody), obj_mtime(4))),
         ({"dir_id": 2, "objectid": 4, "offset": 1, "itype": T_DIRENTRY, "v2": False, "u16": dcnt}, dbody),
-        ({"dir_id": 4, "objectid": 5, "offset": 0, "itype": T_SD, "v2": False}, sd_v1(S_IFREG | 0o644, len(inner))),
+        ({"dir_id": 4, "objectid": 5, "offset": 0, "itype": T_SD, "v2": False}, sd_v1(S_IFREG | 0o644, len(inner), obj_mtime(5))),
         ({"dir_id": 4, "objectid": 5, "offset": 1, "itype": T_DIRECT, "v2": False}, inner),
     ]
     place(img, SB, superblock(nblocks, ROOT, b"ReIsErFs", 2))

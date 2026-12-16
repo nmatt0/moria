@@ -143,6 +143,7 @@ struct InodeHdr {
     uint16_t mode = 0;
     uint8_t inl = 0;
     uint64_t size = 0;
+    std::optional<FileTime> mtime;  // i_mtime (+48) / i_mtime_nsec (+64)
     uint32_t cur_addrs = 0;   // in-inode data slots before the i_nid trees
     uint64_t iaddr_base = 0;  // absolute offset of i_addr data region
     uint64_t io = 0;          // absolute offset of the inode node block
@@ -164,6 +165,9 @@ std::optional<InodeHdr> read_inode(Ctx& c, uint32_t nid) {
     h.mode = *mode;
     h.inl = (*inl_b)[0];
     h.size = *size;
+    auto mt = c.r.at<uint64_t>(io + 48, Endian::Little);
+    auto mtn = c.r.at<uint32_t>(io + 64, Endian::Little);
+    if (mt && mtn) h.mtime = FileTime{static_cast<int64_t>(*mt), *mtn};
     uint32_t extra_isize = 0;
     if (h.inl & EXTRA_ATTR) {
         auto e = u16(c.r, io + 360);  // i_extra_isize
@@ -431,14 +435,14 @@ void handle_child(Ctx& c, const Dentry& e, const std::string& rel, size_t depth)
         if (read_file(c, *h, 4096, t)) {
             std::string target(t.begin(), t.end());
             if (auto z = target.find('\0'); z != std::string::npos) target.resize(z);
-            if (!target.empty() && c.root.make_symlink(full, target)) c.out.symlinks++;
+            if (!target.empty() && c.root.make_symlink(full, target, h->mtime)) c.out.symlinks++;
         }
         return;
     }
     if ((h->mode & S_IFMT) != 0 && (h->mode & S_IFMT) != 0100000) return;  // skip devices/fifos
     std::vector<uint8_t> data;
     if (read_file(c, *h, MAX_FILE_BYTES, data)) {
-        if (c.root.write_file(full, data, h->mode & 0777)) {
+        if (c.root.write_file(full, data, h->mode & 0777, h->mtime)) {
             c.out.files++;
             c.out.bytes += data.size();
         } else {
@@ -453,7 +457,8 @@ void walk(Ctx& c, uint32_t nid, const std::string& rel, size_t depth) {
     auto h = read_inode(c, nid);
     if (!h) { c.truncated = true; return; }
     if ((h->mode & S_IFMT) != S_IFDIR) return;
-    if (!rel.empty() && c.root.make_dir(c.subdir + "/" + rel)) c.out.dirs++;
+    if (!rel.empty() && c.root.make_dir(c.subdir + "/" + rel, h->mtime)) c.out.dirs++;
+    if (rel.empty() && h->mtime) c.root.set_time(c.subdir, *h->mtime);
     if (!c.stack.insert(nid).second) return;  // cycle guard
     std::vector<Dentry> entries;
     dir_entries(c, *h, entries);

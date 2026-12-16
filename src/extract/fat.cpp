@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "extract/filetime.hpp"
 #include "extract/safepath.hpp"
 
 namespace ft {
@@ -188,13 +189,17 @@ void walk_dir(Ctx& c, const std::vector<uint8_t>& dir, const std::string& rel, s
         std::memcpy(&lo, e + 26, 2);
         std::memcpy(&size, e + 28, 4);
         const uint32_t first = (uint32_t(hi) << 16) | lo;
+        uint16_t wtime, wdate;  // DIR_WrtTime @22, DIR_WrtDate @24 (zone-less DOS time, read as UTC)
+        std::memcpy(&wtime, e + 22, 2);
+        std::memcpy(&wdate, e + 24, 2);
+        const std::optional<FileTime> mtime = dos_to_filetime(wdate, wtime);
         const std::string child_rel = rel.empty() ? name : rel + "/" + name;
         const std::string full = c.subdir + "/" + child_rel;
 
         if (attr & ATTR_DIR) {
             if (first < 2) continue;
             if (!c.dir_stack.insert(first).second) continue;  // cycle guard
-            if (c.root.make_dir(full)) c.out.dirs++;
+            if (c.root.make_dir(full, mtime)) c.out.dirs++;
             std::vector<uint8_t> sub;
             if (read_chain(c.fs, first, uint64_t(64) << 20, sub))
                 walk_dir(c, sub, child_rel, depth + 1);
@@ -211,7 +216,7 @@ void walk_dir(Ctx& c, const std::vector<uint8_t>& dir, const std::string& rel, s
                 continue;
             }
             if (data.size() > want) data.resize(static_cast<size_t>(want));
-            if (c.root.write_file(full, data, 0644)) {
+            if (c.root.write_file(full, data, 0644, mtime)) {
                 c.out.files++;
                 c.out.bytes += data.size();
             } else {

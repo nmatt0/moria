@@ -91,6 +91,8 @@ struct Super {
     uint64_t meta_base = 0;  // absolute offset of the metadata (inode) area
     uint64_t packed_nid = 0; // nid of the special packed inode (fragments/dedupe)
     bool has_packed = false;
+    uint64_t epoch = 0;       // build_time @24: base for compact-inode mtimes
+    uint32_t epoch_nsec = 0;  // build_time_nsec @32
 };
 
 struct Inode {
@@ -100,6 +102,7 @@ struct Inode {
     uint64_t raw_blk = 0;     // i_u: starting block for flat layouts
     uint64_t inline_off = 0;  // absolute offset of the inline tail
     uint64_t inode_end = 0;   // absolute offset just past inode + xattrs (unrounded)
+    FileTime mtime;           // extended: i_mtime/i_mtime_nsec; compact: epoch + i_mtime32
 };
 
 struct Ctx {
@@ -138,10 +141,17 @@ std::optional<Inode> read_inode(Ctx& c, uint64_t nid) {
         auto sz = c.r.at<uint64_t>(io + 8, Endian::Little);
         if (!sz) return std::nullopt;
         n.size = *sz;
+        auto mt = c.r.at<uint64_t>(io + 32, Endian::Little);
+        auto mtn = u32(c.r, io + 40);
+        if (mt && mtn) n.mtime = FileTime{static_cast<int64_t>(*mt), *mtn};
     } else {
         auto sz = u32(c.r, io + 8);
         if (!sz) return std::nullopt;
         n.size = *sz;
+        // Compact inodes carry a 32-bit offset from the superblock build time
+        // (zero in images from older mkfs, which then all read as build time).
+        auto rel = u32(c.r, io + 12);
+        n.mtime = FileTime{static_cast<int64_t>(c.sb.epoch + (rel ? *rel : 0)), c.sb.epoch_nsec};
     }
     const uint64_t xattr_size = *xic ? (12 + uint64_t(*xic - 1) * 4) : 0;
     n.inline_off = io + isize + xattr_size;
@@ -717,7 +727,8 @@ void walk(Ctx& c, uint64_t nid, const std::string& rel, size_t depth) {
     const std::string full = c.subdir + (rel.empty() ? "" : "/" + rel);
 
     if (type == S_IFDIR) {
-        if (!rel.empty() && c.root.make_dir(full)) c.out.dirs++;
+        if (!rel.empty() && c.root.make_dir(full, n.mtime)) c.out.dirs++;
+        if (rel.empty()) c.root.set_time(full, n.mtime);
         if (!c.stack.insert(nid).second) return;  // cycle guard
         std::vector<uint8_t> data;
         if (read_data(c, n, uint64_t(64) << 20, data)) {
@@ -734,12 +745,12 @@ void walk(Ctx& c, uint64_t nid, const std::string& rel, size_t depth) {
         if (read_data(c, n, 4096, t)) {
             std::string target(t.begin(), t.end());
             if (auto z = target.find('\0'); z != std::string::npos) target.resize(z);
-            if (!target.empty() && c.root.make_symlink(full, target)) c.out.symlinks++;
+            if (!target.empty() && c.root.make_symlink(full, target, n.mtime)) c.out.symlinks++;
         }
     } else if (type == S_IFREG) {
         std::vector<uint8_t> data;
         if (read_data(c, n, MAX_FILE_BYTES, data)) {
-            if (c.root.write_file(full, data, n.mode & 0777)) {
+            if (c.root.write_file(full, data, n.mode & 0777, n.mtime)) {
                 c.out.files++;
                 c.out.bytes += data.size();
             } else {
@@ -781,6 +792,8 @@ bool extract_erofs(const Reader& r, const Finding& f, SafeRoot& root, const std:
     c.sb.block_size = uint64_t(1) << bb;
     c.sb.blkszbits = bb;
     c.sb.meta_base = f.offset + uint64_t(*meta_blkaddr) * c.sb.block_size;
+    c.sb.epoch = r.at<uint64_t>(sbo + 24, Endian::Little).value_or(0);
+    c.sb.epoch_nsec = u32(r, sbo + 32).value_or(0);
     // FRAGMENTS/DEDUPE feature (0x20) => a special packed inode holds fragment data.
     if (feat_incompat && (*feat_incompat & 0x20) && packed_nid && *packed_nid) {
         c.sb.packed_nid = *packed_nid;

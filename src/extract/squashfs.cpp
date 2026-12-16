@@ -152,6 +152,7 @@ struct MetaReader {
 struct Inode {
     uint16_t type = 0;
     uint16_t mode = 0;
+    uint32_t mtime = 0;  // seconds since the epoch, unsigned in squashfs 4
     // file
     uint64_t blocks_start = 0;
     uint64_t file_size = 0;
@@ -237,6 +238,7 @@ bool read_inode(Ctx& c, uint64_t ref, Inode& node) {
         return false;
     node.type = type;
     node.mode = mode;
+    node.mtime = mtime;
 
     switch (type) {
         case 1: {  // basic directory
@@ -412,7 +414,8 @@ void walk(Ctx& c, uint64_t ref, const std::string& rel, size_t depth) {
     switch (node.type) {
         case 1:
         case 8: {  // directory
-            if (!c.root.make_dir(c.subdir + "/" + rel) && !rel.empty()) return;
+            if (!c.root.make_dir(c.subdir + "/" + rel, FileTime{node.mtime, 0}) && !rel.empty())
+                return;
             c.out.dirs++;
             // Read the directory listing from the directory table.
             MetaReader dr{c, c.offset_base + c.sb.directory_table_start + node.dir_start_block};
@@ -463,7 +466,8 @@ void walk(Ctx& c, uint64_t ref, const std::string& rel, size_t depth) {
             }
             // Preserve mode bits but guarantee the analyst can read the file
             // (squashfs may carry exec-only 0111 binaries; force owner rw).
-            if (c.root.write_file(c.subdir + "/" + rel, contents, node.mode | 0600)) {
+            if (c.root.write_file(c.subdir + "/" + rel, contents, node.mode | 0600,
+                                   FileTime{node.mtime, 0})) {
                 c.out.files++;
                 c.out.bytes += contents.size();
             } else {
@@ -473,7 +477,8 @@ void walk(Ctx& c, uint64_t ref, const std::string& rel, size_t depth) {
         }
         case 3:
         case 10: {  // symlink
-            if (c.root.make_symlink(c.subdir + "/" + rel, node.symlink_target))
+            if (c.root.make_symlink(c.subdir + "/" + rel, node.symlink_target,
+                                    FileTime{node.mtime, 0}))
                 c.out.symlinks++;
             return;
         }

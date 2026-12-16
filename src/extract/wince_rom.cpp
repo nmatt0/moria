@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "extract/lzx.hpp"
+#include "extract/filetime.hpp"
 #include "extract/safepath.hpp"
 #include "wince_rom_parse.hpp"
 
@@ -317,7 +318,7 @@ bool extract_wince_rom(const Reader& r, const Finding& f, SafeRoot& root, const 
             out.warnings.push_back(m.name + ": " + std::to_string(failed) +
                                    " section(s) failed to decompress, stored raw");
         const std::string rel = subdir + "/modules/" + unique_name(used_mod, flat_name(m.name));
-        if (!root.write_file(rel, pe, 0644)) {
+        if (!root.write_file(rel, pe, 0644, windows_to_filetime(m.filetime))) {
             out.status = "error:write";
             return true;
         }
@@ -360,7 +361,7 @@ bool extract_wince_rom(const Reader& r, const Finding& f, SafeRoot& root, const 
         }
 
         const std::string rel = subdir + "/files/" + unique_name(used_file, name);
-        if (!root.write_file(rel, data, 0644)) {
+        if (!root.write_file(rel, data, 0644, windows_to_filetime(fe.filetime))) {
             out.status = "error:write";
             return true;
         }

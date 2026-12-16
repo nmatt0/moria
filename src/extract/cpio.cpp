@@ -86,6 +86,7 @@ bool extract_cpio(const Reader& r, const Finding& f, SafeRoot& root, const std::
         if (m != "070701" && m != "070702") { truncated = true; break; }
 
         auto c_mode = hex_at(r, pos + 14, 8);
+        auto c_mtime = hex_at(r, pos + 46, 8);
         auto c_filesize = hex_at(r, pos + 54, 8);
         auto c_namesize = hex_at(r, pos + 94, 8);
         if (!c_mode || !c_filesize || !c_namesize || *c_namesize == 0) { truncated = true; break; }
@@ -110,20 +111,22 @@ bool extract_cpio(const Reader& r, const Finding& f, SafeRoot& root, const std::
         const uint32_t type = static_cast<uint32_t>(*c_mode) & S_IFMT_MASK;
         const uint32_t perm = static_cast<uint32_t>(*c_mode) & 0777;
         const bool named = !name.empty() && name != ".";
+        std::optional<FileTime> mtime;
+        if (c_mtime) mtime = FileTime{static_cast<int64_t>(*c_mtime), 0};
         const std::string rel = subdir + "/" + name;
 
         if (type == S_IFDIR_V) {
-            if (named && root.make_dir(rel)) out.dirs++;
+            if (named && root.make_dir(rel, mtime)) out.dirs++;
         } else if (type == S_IFLNK_V) {
             std::string target = read_bytes_str(r, data_off, static_cast<size_t>(fsize));
             if (auto z = target.find('\0'); z != std::string::npos) target.resize(z);
-            if (named && !target.empty() && root.make_symlink(rel, target))
+            if (named && !target.empty() && root.make_symlink(rel, target, mtime))
                 out.symlinks++;
         } else if (type == S_IFREG_V) {
             auto b = r.bytes(data_off, static_cast<size_t>(fsize));
             if (named && b) {
                 std::vector<uint8_t> data(b->begin(), b->end());
-                if (root.write_file(rel, data, perm)) {
+                if (root.write_file(rel, data, perm, mtime)) {
                     out.files++;
                     out.bytes += data.size();
                 } else {

@@ -75,6 +75,7 @@ struct InodeInfo {
     uint64_t sqnum = 0;      // sqnum of the chosen (newest) inode node
     uint32_t mode = 0;
     uint64_t size = 0;
+    std::optional<FileTime> mtime;     // mtime_sec/mtime_nsec of the newest inode node
     std::vector<uint8_t> inline_data;  // symlink target etc. (from newest inode node)
     std::vector<DataChunk> data;
     bool seen = false;
@@ -199,6 +200,8 @@ void scan_nodes(Ctx& c) {
                 auto ino = le32(c.r, pos + 24);
                 auto size = le64(c.r, pos + 48);
                 auto mode = le32(c.r, pos + 104);
+                auto mt_sec = le64(c.r, pos + 72);
+                auto mt_nsec = le32(c.r, pos + 88);
                 auto data_len = le32(c.r, pos + 112);
                 if (ino && mode && size && data_len) {
                     InodeInfo& in = c.inodes[*ino];
@@ -207,6 +210,9 @@ void scan_nodes(Ctx& c) {
                         in.sqnum = sqnum;
                         in.mode = *mode;
                         in.size = *size;
+                        in.mtime.reset();
+                        if (mt_sec && mt_nsec)
+                            in.mtime = FileTime{static_cast<int64_t>(*mt_sec), *mt_nsec};
                         in.inline_data.clear();
                         if (*data_len > 0 && *data_len < *len) {
                             auto d = c.r.bytes(pos + 160, *data_len);
@@ -317,15 +323,15 @@ void write_inode(Ctx& c, uint32_t ino, const std::string& rel) {
     const uint32_t type = in.mode & S_IFMT;
     const std::string full = c.subdir + "/" + rel;
     if (type == S_IFDIR) {
-        if (c.root.make_dir(full)) c.out.dirs++;
+        if (c.root.make_dir(full, in.mtime)) c.out.dirs++;
     } else if (type == S_IFLNK) {
         std::string target(in.inline_data.begin(), in.inline_data.end());
         if (auto z = target.find('\0'); z != std::string::npos) target.resize(z);
-        if (!target.empty() && c.root.make_symlink(full, target)) c.out.symlinks++;
+        if (!target.empty() && c.root.make_symlink(full, target, in.mtime)) c.out.symlinks++;
     } else if (type == S_IFREG) {
         std::vector<uint8_t> content;
         if (build_content(c, in, content)) {
-            if (c.root.write_file(full, content, in.mode & 0777)) {
+            if (c.root.write_file(full, content, in.mode & 0777, in.mtime)) {
                 c.out.files++;
                 c.out.bytes += content.size();
             } else {
@@ -419,6 +425,8 @@ void parse_ubifs(const Reader& img, SafeRoot& root, const std::string& subdir, E
     const bool root_present = c.inodes.count(UBIFS_ROOT_INO) || c.dents.count(UBIFS_ROOT_INO);
     walk_dir(c, UBIFS_ROOT_INO, "", 0);
     recover_orphans(c);
+    if (auto ri = c.inodes.find(UBIFS_ROOT_INO); ri != c.inodes.end() && ri->second.mtime)
+        root.set_time(subdir, *ri->second.mtime);
     if (!root_present) c.truncated = true;
     if (c.truncated) truncated = true;
 }

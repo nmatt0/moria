@@ -75,6 +75,8 @@ python3 tests/test_cfbf.py
 python3 tests/test_vbf.py
 # VFW firmware container: CRC-32-verified extraction round-trip + confidence tiers.
 python3 tests/test_vfw.py
+# Extracted entries keep their source mtimes (zip/tar/cpio + maker-tool filesystems, issue #83).
+python3 tests/test_mtime.py
 # Philips Sonicare ".upg": identification (tag-gated verified), label clamp, extraction round-trip.
 python3 tests/test_sonicare_upg.py
 echo

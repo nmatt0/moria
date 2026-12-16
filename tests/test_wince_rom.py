@@ -50,6 +50,17 @@ DATA_LOADED = DATA + bytes(DATA_VSIZE - len(DATA))
 IMAGE_VSIZE = DATA_RVA + DATA_VSIZE
 
 
+# ftTime values in the TOC / FILES entries (Windows FILETIME), checked against
+# the extracted files' mtimes.
+MOD_TIME = 1104537600    # 2005-01-01 00:00:00 UTC
+FILE_TIME = 1136073600   # 2006-01-01 00:00:00 UTC
+
+
+def filetime(sec):
+    t = (sec + 11644473600) * 10_000_000
+    return t & 0xFFFFFFFF, t >> 32
+
+
 def build_rom():
     """Assemble a ROM image; returns the bytes."""
     img = bytearray(0x40)
@@ -92,9 +103,9 @@ def build_rom():
     e32 += struct.pack("<12I", *([0] * 12))                    # 6 x (rva, size)
     e32_off = add(e32)
 
-    toc = struct.pack("<8I", 0x20, 0, 0, len(TEXT) + DATA_VSIZE, va(mod_name), va(e32_off),
+    toc = struct.pack("<8I", 0x20, *filetime(MOD_TIME), len(TEXT) + DATA_VSIZE, va(mod_name), va(e32_off),
                       va(o32_off), BASE)
-    filetab = struct.pack("<7I", 0x20, 0, 0, len(PLAIN), len(PLAIN), va(f1_name), va(f1_off))
+    filetab = struct.pack("<7I", 0x20, *filetime(FILE_TIME), len(PLAIN), len(PLAIN), va(f1_name), va(f1_off))
     filetab += struct.pack("<7I", 0x20, 0, 0, len(PACKED), len(packed), va(f2_name), va(f2_off))
 
     while len(img) % 4:
@@ -201,6 +212,12 @@ def main():
         got = open(os.path.join(root, "files", "packed.bin"), "rb").read()
         if got != PACKED:
             return fail("CECompress ROM file differs (%d vs %d bytes)" % (len(got), len(PACKED)))
+
+        # ftTime is preserved as the extracted entries' mtime (issue #83).
+        for rel, want in (("files/boot.ini", FILE_TIME), ("modules/test.dll", MOD_TIME)):
+            got_t = int(os.lstat(os.path.join(root, rel)).st_mtime)
+            if got_t != want:
+                return fail("%s mtime %d != ftTime %d" % (rel, got_t, want))
 
         pe = open(os.path.join(root, "modules", "test.dll"), "rb").read()
         machine, secs = pe_sections(pe)

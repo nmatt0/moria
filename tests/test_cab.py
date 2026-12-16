@@ -30,6 +30,7 @@ MORIA = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "..", "build", 
 from lzxbuild import lzx_compress, lzx_stored_stream  # noqa: E402
 
 COMP_NONE, COMP_MSZIP, COMP_LZX = 0, 1, 3
+DOS_STAMP = 978348300  # every CFFILE carries date 0x2A21 time 0x5B20: 2001-01-01 11:25:00
 FRAME = 32768
 
 
@@ -186,7 +187,9 @@ INSTALL_HDR = bytes(range(256)) * 4
 
 def run(path, outdir=None):
     cmd = [MORIA, "-e", "-j", path, "-C", outdir] if outdir else [MORIA, "-j", path]
-    r = subprocess.run(cmd, capture_output=True, timeout=180)
+    # A non-UTC zone with DST: the zone-less CFFILE date must not move with it.
+    r = subprocess.run(cmd, capture_output=True, timeout=180,
+                       env=dict(os.environ, TZ="NST3:30NDT,M3.2.0,M11.1.0"))
     if r.returncode != 0:
         raise SystemExit("moria exited %d: %s" % (r.returncode, r.stderr.decode("replace")))
     return json.loads(r.stdout)
@@ -228,6 +231,9 @@ def check_roundtrip(tmp, name, folders, files, payloads, reserve=None, want_comp
         if got != want:
             return fail("%s: member %s differs (%d vs %d bytes)" %
                         (name, member, len(got), len(want)))
+        if os.stat(p).st_mtime_ns != DOS_STAMP * 10**9:
+            return fail("%s: member %s mtime %d, want %d (DOS 0x2A21/0x5B20 read as UTC)" %
+                        (name, member, os.stat(p).st_mtime, DOS_STAMP))
     return 0
 
 

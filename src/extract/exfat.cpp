@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "extract/filetime.hpp"
 #include "extract/safepath.hpp"
 
 namespace ft {
@@ -114,6 +115,27 @@ struct Ctx {
 
 void walk_dir(Ctx& c, const std::vector<uint8_t>& dir, const std::string& rel, size_t depth);
 
+// File entry LastModifiedTimestamp @12 (DOS time low 16 / date high 16),
+// 10 ms increment @21, UTC offset @24 (bit 7 = valid, low 7 bits signed 15-min
+// units). With a valid offset the time is exact; otherwise it is read as UTC.
+std::optional<FileTime> exfat_mtime(const uint8_t* e) {
+    uint32_t ts;
+    std::memcpy(&ts, e + 12, 4);
+    const uint16_t time = ts & 0xffff, date = ts >> 16;
+    const uint8_t inc10ms = e[21] <= 199 ? e[21] : 0;
+    const uint8_t utcoff = e[24];
+    std::optional<FileTime> t = dos_to_filetime(date, time);
+    if (t && (utcoff & 0x80)) {
+        const int8_t off = static_cast<int8_t>(utcoff << 1) >> 1;  // sign-extend 7 bits
+        t->sec -= int64_t(off) * 15 * 60;
+    }
+    if (t) {
+        t->sec += inc10ms / 100;
+        t->nsec = (inc10ms % 100) * 10000000u;
+    }
+    return t;
+}
+
 void walk_dir(Ctx& c, const std::vector<uint8_t>& dir, const std::string& rel, size_t depth) {
     if (depth > MAX_DEPTH) { c.truncated = true; return; }
     for (size_t off = 0; off + 32 <= dir.size(); off += 32) {
@@ -127,6 +149,7 @@ void walk_dir(Ctx& c, const std::vector<uint8_t>& dir, const std::string& rel, s
         const uint8_t secondary = e[1];
         uint16_t attr;
         std::memcpy(&attr, e + 4, 2);
+        const std::optional<FileTime> mtime = exfat_mtime(e);
         // The stream extension is the next entry; name entries follow it.
         const size_t stream_off = off + 32;
         if (stream_off + 32 > dir.size() || dir[stream_off] != ENTRY_STREAM) continue;
@@ -162,7 +185,7 @@ void walk_dir(Ctx& c, const std::vector<uint8_t>& dir, const std::string& rel, s
         if (attr & ATTR_DIR) {
             if (first_cluster < 2) continue;
             if (!c.dir_stack.insert(first_cluster).second) continue;  // cycle guard
-            if (c.root.make_dir(full)) c.out.dirs++;
+            if (c.root.make_dir(full, mtime)) c.out.dirs++;
             std::vector<uint8_t> sub;
             if (read_run(c.fs, first_cluster, nofc, MAX_DIR_BYTES, sub))
                 walk_dir(c, sub, child_rel, depth + 1);
@@ -176,7 +199,7 @@ void walk_dir(Ctx& c, const std::vector<uint8_t>& dir, const std::string& rel, s
                 if (!read_run(c.fs, first_cluster, nofc, want, data)) { c.truncated = true; continue; }
                 if (data.size() > want) data.resize(static_cast<size_t>(want));
             }
-            if (c.root.write_file(full, data, 0644)) {
+            if (c.root.write_file(full, data, 0644, mtime)) {
                 c.out.files++;
                 c.out.bytes += data.size();
             } else {
