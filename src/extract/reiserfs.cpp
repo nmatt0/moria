@@ -283,6 +283,15 @@ bool sd_mode_size(Ctx& c, const Item& sd, uint16_t& mode, uint64_t& size) {
     return true;
 }
 
+// sd_mtime: u32 seconds @28 in a v2 stat_data, @16 in v1.
+std::optional<FileTime> sd_mtime(Ctx& c, const Item& sd) {
+    const uint64_t off = sd.v2 ? 28 : 16;
+    if (sd.body_len < off + 4) return std::nullopt;
+    auto t = rd32(c.r, sd.body_off + off);
+    if (!t) return std::nullopt;
+    return FileTime{static_cast<int64_t>(*t), 0};
+}
+
 // Reconstruct a regular file / symlink target for an object into `out` (capped).
 void read_content(Ctx& c, uint32_t dir_id, uint32_t objectid, uint64_t size,
                   std::vector<uint8_t>& out) {
@@ -390,6 +399,9 @@ void walk_dir(Ctx& c, uint32_t dir_id, uint32_t objectid, const std::string& rel
     if (c.files_seen++ > MAX_FILES) { c.truncated = true; return; }
     const uint64_t k = okey(dir_id, objectid);
     if (!c.stack.insert(k).second) return;  // directory cycle (corrupt image)
+    if (const Item* self = find_sd(c, dir_id, objectid); self && c.root)
+        if (auto t = sd_mtime(c, *self))
+            c.root->set_time(rel.empty() ? c.subdir : c.subdir + "/" + rel, *t);
 
     for (const Entry& e : dir_entries(c, dir_id, objectid)) {
         const std::string& name = e.name;
@@ -404,6 +416,7 @@ void walk_dir(Ctx& c, uint32_t dir_id, uint32_t objectid, const std::string& rel
         const std::string child_rel = rel.empty() ? name : rel + "/" + name;
         const std::string full = c.subdir + "/" + child_rel;
         const uint16_t type = mode & S_IFMT;
+        const std::optional<FileTime> mtime = sd_mtime(c, *sd);
 
         if (type == S_IFDIR) {
             if (c.root && c.root->make_dir(full)) c.out.dirs++;
@@ -413,11 +426,11 @@ void walk_dir(Ctx& c, uint32_t dir_id, uint32_t objectid, const std::string& rel
             read_content(c, e.dir_id, e.objectid, std::min<uint64_t>(size, 4096), buf);
             std::string target(buf.begin(), buf.end());
             if (auto z = target.find('\0'); z != std::string::npos) target.resize(z);
-            if (!target.empty() && c.root && c.root->make_symlink(full, target)) c.out.symlinks++;
+            if (!target.empty() && c.root && c.root->make_symlink(full, target, mtime)) c.out.symlinks++;
         } else if (type == S_IFREG) {
             std::vector<uint8_t> data;
             read_content(c, e.dir_id, e.objectid, size, data);
-            if (c.root && c.root->write_file(full, data, mode & 0777)) {
+            if (c.root && c.root->write_file(full, data, mode & 0777, mtime)) {
                 c.out.files++;
                 c.out.bytes += data.size();
             } else if (c.root) {

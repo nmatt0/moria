@@ -9,12 +9,14 @@
 #include <string>
 #include <vector>
 
+#include "extract/filetime.hpp"
 #include "extract/safepath.hpp"
 
 namespace ft {
 
 namespace {
 
+constexpr uint32_t ATTR_STANDARD_INFORMATION = 0x10;
 constexpr uint32_t ATTR_FILE_NAME = 0x30;
 constexpr uint32_t ATTR_DATA = 0x80;
 constexpr uint32_t ATTR_REPARSE_POINT = 0xC0;  // symlinks/junctions
@@ -44,6 +46,7 @@ struct Entry {
     std::vector<RunEntry> runs;
     uint64_t data_size = 0;
     bool reparse = false;
+    std::optional<FileTime> mtime;  // $STANDARD_INFORMATION modification time
 };
 
 // Apply the NTFS Update Sequence Array fixup to an in-memory record.
@@ -142,7 +145,15 @@ bool parse_record(std::vector<uint8_t> rec, Entry& e) {
         uint16_t aflags;
         std::memcpy(&aflags, rec.data() + p + 0x0C, 2);
 
-        if (type == ATTR_FILE_NAME && !nonres) {
+        if (type == ATTR_STANDARD_INFORMATION && !nonres) {
+            uint16_t vofs;
+            std::memcpy(&vofs, rec.data() + p + 0x14, 2);
+            if (p + vofs + 16 <= p + alen) {
+                uint64_t mt;
+                std::memcpy(&mt, rec.data() + p + vofs + 8, 8);
+                e.mtime = windows_to_filetime(mt);
+            }
+        } else if (type == ATTR_FILE_NAME && !nonres) {
             uint32_t vlen;
             uint16_t vofs;
             std::memcpy(&vlen, rec.data() + p + 0x10, 4);
@@ -311,7 +322,7 @@ bool extract_ntfs(const Reader& r, const Finding& f, SafeRoot& root, const std::
         if (!path || path->empty()) continue;
         const std::string full = subdir + "/" + *path;
         if (e.is_dir) {
-            if (root.make_dir(full)) out.dirs++;
+            if (root.make_dir(full, e.mtime)) out.dirs++;
             continue;
         }
         std::vector<uint8_t> data;
@@ -321,7 +332,7 @@ bool extract_ntfs(const Reader& r, const Finding& f, SafeRoot& root, const std::
             else
                 data = read_runs(fs, e.runs, std::min<uint64_t>(e.data_size, MAX_FILE_BYTES));
         }
-        if (root.write_file(full, data, 0644)) {
+        if (root.write_file(full, data, 0644, e.mtime)) {
             out.files++;
             out.bytes += data.size();
         } else {
@@ -329,6 +340,8 @@ bool extract_ntfs(const Reader& r, const Finding& f, SafeRoot& root, const std::
         }
     }
 
+    if (auto ri = entries.find(ROOT_REF); ri != entries.end() && ri->second.mtime)
+        root.set_time(subdir, *ri->second.mtime);
     out.status = truncated ? "partial" : "ok";
     return true;
 }

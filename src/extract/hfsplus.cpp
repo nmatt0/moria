@@ -148,6 +148,7 @@ struct Node {
     bool is_dir = false;
     bool compressed = false;       // file: ownerFlags & UF_COMPRESSED (decmpfs)
     uint16_t mode = 0;             // file: permissions.fileMode (for symlink detect)
+    std::optional<FileTime> mtime; // contentModDate @16 (seconds since 1904 GMT)
     uint64_t data_size = 0;        // file: data-fork logical size
     uint64_t rsrc_size = 0;        // file: resource-fork logical size
     Extent extents[8]{};           // file: data-fork inline extents
@@ -311,6 +312,13 @@ void parse_record(Ctx& c, size_t rp, size_t rlen) {
     std::string name = utf16be_to_utf8(name16);
 
     const uint32_t rec_type = be16(data_off);
+    // contentModDate @16 in both folder and file records; 0 means unset.
+    auto mod_date = [&]() -> std::optional<FileTime> {
+        if (data_off + 20 > cat.size()) return std::nullopt;
+        const uint32_t d = be32(data_off + 16);
+        if (d == 0) return std::nullopt;
+        return FileTime{static_cast<int64_t>(d) - 2082844800, 0};
+    };
     if (rec_type == REC_FOLDER) {
         if (data_off + 12 > cat.size()) return;
         Node n;
@@ -318,6 +326,7 @@ void parse_record(Ctx& c, size_t rp, size_t rlen) {
         n.parent = parent;
         n.cnid = be32(data_off + 8);  // folderID
         n.is_dir = true;
+        n.mtime = mod_date();
         c.by_parent[parent].push_back(c.nodes.size());
         c.nodes.push_back(std::move(n));
     } else if (rec_type == REC_FILE) {
@@ -329,6 +338,7 @@ void parse_record(Ctx& c, size_t rp, size_t rlen) {
         n.parent = parent;
         n.cnid = be32(data_off + 8);
         n.is_dir = false;
+        n.mtime = mod_date();
         n.compressed = (be16(data_off + 40) & UF_COMPRESSED) != 0;  // adminFlags@40,ownerFlags@41
         n.mode = static_cast<uint16_t>(be16(data_off + 42));
         n.data_size = (uint64_t(be32(data_off + 88)) << 32) | be32(data_off + 92);
@@ -404,7 +414,7 @@ void walk(Ctx& c, uint32_t cnid, const std::string& rel, size_t depth) {
         const std::string child = rel.empty() ? name : rel + "/" + name;
         const std::string full = c.subdir + "/" + child;
         if (n.is_dir) {
-            if (c.root.make_dir(full)) c.out.dirs++;
+            if (c.root.make_dir(full, n.mtime)) c.out.dirs++;
             walk(c, n.cnid, child, depth + 1);
         } else if ((n.mode & S_IFMT_) == S_IFLNK_) {
             std::vector<Extent> ex = full_extents(c, FORK_DATA, n.cnid, n.extents, n.data_size);
@@ -412,7 +422,7 @@ void walk(Ctx& c, uint32_t cnid, const std::string& rel, size_t depth) {
             read_extents(c, ex.data(), ex.size(), n.data_size, data);
             std::string target(data.begin(), data.end());
             if (!target.empty() && target.find('\0') == std::string::npos &&
-                c.root.make_symlink(full, target))
+                c.root.make_symlink(full, target, n.mtime))
                 c.out.symlinks++;
         } else {
             std::vector<Extent> ex = full_extents(c, FORK_DATA, n.cnid, n.extents, n.data_size);
@@ -422,7 +432,7 @@ void walk(Ctx& c, uint32_t cnid, const std::string& rel, size_t depth) {
             if (n.compressed) c.n_compressed++;  // data fork is empty; contents live in decmpfs
             if (n.rsrc_size) c.n_resource++;      // resource fork is not extracted
             const uint32_t mode = (n.mode & 0777) ? (n.mode & 0777) : 0644;
-            if (c.root.write_file(full, data, mode)) {
+            if (c.root.write_file(full, data, mode, n.mtime)) {
                 c.out.files++;
                 c.out.bytes += data.size();
             }
@@ -502,6 +512,8 @@ bool extract_hfsplus(const Reader& r, const Finding& f, SafeRoot& root, const st
 
     collect_records(c, node_size, first_leaf);
     walk(c, ROOT_CNID, "", 0);
+    for (const Node& n : c.nodes)
+        if (n.is_dir && n.cnid == ROOT_CNID && n.mtime) { root.set_time(subdir, *n.mtime); break; }
 
     // Explain an incomplete result: a bare "partial" hides which files lost data.
     out.hit_limit = c.hit_limit;

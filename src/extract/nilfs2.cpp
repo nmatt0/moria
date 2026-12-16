@@ -45,6 +45,8 @@ constexpr uint32_t SEGSUM_MAGIC = 0x1eaffa11;
 
 // inode layout
 constexpr uint64_t I_SIZE_OFF = 8;
+constexpr uint64_t I_MTIME_OFF = 24;       // u64 seconds
+constexpr uint64_t I_MTIME_NSEC_OFF = 36;  // u32
 constexpr uint64_t I_MODE_OFF = 48;
 constexpr uint64_t I_BMAP_OFF = 56;
 constexpr uint64_t I_BMAP_BYTES = 56;  // NILFS_BMAP_SIZE (7 * 8)
@@ -212,6 +214,13 @@ std::optional<uint64_t> read_inode(Ctx& c, uint64_t ino) {
 }
 
 // Read the full content of a regular file / symlink target into `out`.
+std::optional<FileTime> inode_mtime(Ctx& c, uint64_t inode_off) {
+    auto sec = rd64(c.r, inode_off + I_MTIME_OFF);
+    auto nsec = rd32(c.r, inode_off + I_MTIME_NSEC_OFF);
+    if (!sec || !nsec) return std::nullopt;
+    return FileTime{static_cast<int64_t>(*sec), *nsec};
+}
+
 void read_content(Ctx& c, uint64_t inode_off, uint64_t size, std::vector<uint8_t>& out) {
     if (size > MAX_FILE_BYTES) { size = MAX_FILE_BYTES; c.truncated = true; }
     if (size > c.r.size()) { size = c.r.size(); c.truncated = true; }
@@ -277,6 +286,8 @@ void walk(Ctx& c, uint64_t ino, const std::string& rel, size_t depth) {
     if (!io) { c.truncated = true; c.dir_stack.erase(ino); return; }
     auto dsize = rd64(c.r, *io + I_SIZE_OFF);
     if (!dsize) { c.truncated = true; c.dir_stack.erase(ino); return; }
+    if (auto t = inode_mtime(c, *io); t && c.root)
+        c.root->set_time(rel.empty() ? c.subdir : c.subdir + "/" + rel, *t);
 
     for (const DirEnt& e : read_dir(c, *io, *dsize)) {
         if (e.name.empty() || e.name == "." || e.name == "..") continue;
@@ -290,6 +301,7 @@ void walk(Ctx& c, uint64_t ino, const std::string& rel, size_t depth) {
         const std::string child_rel = rel.empty() ? e.name : rel + "/" + e.name;
         const std::string full = c.subdir + "/" + child_rel;
         const uint16_t type = *mode & S_IFMT;
+        const std::optional<FileTime> mtime = inode_mtime(c, *cio);
 
         if (type == S_IFDIR) {
             if (c.root && c.root->make_dir(full)) c.out.dirs++;
@@ -299,11 +311,11 @@ void walk(Ctx& c, uint64_t ino, const std::string& rel, size_t depth) {
             read_content(c, *cio, std::min<uint64_t>(*size, 4096), buf);
             std::string target(buf.begin(), buf.end());
             if (auto z = target.find('\0'); z != std::string::npos) target.resize(z);
-            if (!target.empty() && c.root && c.root->make_symlink(full, target)) c.out.symlinks++;
+            if (!target.empty() && c.root && c.root->make_symlink(full, target, mtime)) c.out.symlinks++;
         } else if (type == S_IFREG) {
             std::vector<uint8_t> data;
             read_content(c, *cio, *size, data);
-            if (c.root && c.root->write_file(full, data, *mode & 0777)) {
+            if (c.root && c.root->write_file(full, data, *mode & 0777, mtime)) {
                 c.out.files++;
                 c.out.bytes += data.size();
             } else if (c.root) {

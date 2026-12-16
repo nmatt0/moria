@@ -41,6 +41,7 @@ struct CeModule {
     uint32_t e32 = 0;  // virtual address of the E32 ROM header
     uint32_t o32 = 0;  // virtual address of the O32 section table
     uint32_t load = 0;
+    uint64_t filetime = 0;  // ftTime @0x04 (Windows FILETIME, 0 = unset)
 };
 
 struct CeFile {
@@ -49,6 +50,7 @@ struct CeFile {
     uint32_t real = 0;  // decompressed size
     uint32_t comp = 0;  // stored size (== real when not compressed)
     uint32_t load = 0;  // virtual address of the stored bytes
+    uint64_t filetime = 0;  // ftTime @0x04 (Windows FILETIME, 0 = unset)
 };
 
 // Locate and parse the ROMHDR for a ROM starting at `base`. Returns false when

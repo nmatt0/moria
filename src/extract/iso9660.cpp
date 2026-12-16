@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "extract/filetime.hpp"
 #include "extract/safepath.hpp"
 
 namespace ft {
@@ -46,6 +47,7 @@ struct RockRidge {
     std::string name;      // NM (may be empty)
     std::string symlink;   // SL target (may be empty)
     bool is_symlink = false;
+    std::optional<FileTime> mtime;  // TF MODIFY, overrides the record date
 };
 
 // Assemble the full System Use area (inline + CE continuations) then decode the
@@ -86,6 +88,15 @@ RockRidge parse_rock_ridge(Ctx& c, std::span<const uint8_t> inline_su) {
                 }
                 q += 2 + clen;
             }
+        } else if (e[0] == 'T' && e[1] == 'F' && len >= 5) {
+            // TF: flags@4, then one stamp per set bit in order CREATION(0),
+            // MODIFY(1), ACCESS(2), ...; 17-byte long form when bit 7 is set.
+            const uint8_t tflags = e[4];
+            const size_t sz = (tflags & 0x80) ? 17 : 7;
+            size_t q = 5;
+            if (tflags & 0x01) q += sz;  // skip CREATION
+            if ((tflags & 0x02) && q + sz <= len)
+                rr.mtime = (sz == 17) ? iso9660_long_time(e + q) : iso9660_short_time(e + q);
         } else if (e[0] == 'C' && e[1] == 'E' && len >= 28 && ce_follows < MAX_CE) {
             // Continuation: block@4 (LE), offset@12 (LE), length@20 (LE).
             ++ce_follows;
@@ -157,6 +168,7 @@ void walk(Ctx& c, uint32_t lba, uint32_t length, const std::string& rel, size_t 
         RockRidge rr = parse_rock_ridge(c, su);
 
         std::string name = !rr.name.empty() ? rr.name : clean_iso_name(raw_name);
+        const std::optional<FileTime> mtime = rr.mtime ? rr.mtime : iso9660_short_time(d + o + 18);
         if (name.empty() || name == "." || name == ".." || name.find('/') != std::string::npos) {
             o += rl;
             continue;
@@ -166,10 +178,10 @@ void walk(Ctx& c, uint32_t lba, uint32_t length, const std::string& rel, size_t 
         const uint64_t data_off = c.base + uint64_t(extent + ext_attr) * c.block_size;
 
         if (rr.is_symlink) {
-            if (!rr.symlink.empty() && c.root.make_symlink(full, rr.symlink)) c.out.symlinks++;
+            if (!rr.symlink.empty() && c.root.make_symlink(full, rr.symlink, mtime)) c.out.symlinks++;
         } else if (flags & FLAG_DIR) {
             if (!c.dir_stack.insert(extent).second) { o += rl; continue; }  // cycle guard
-            if (c.root.make_dir(full)) c.out.dirs++;
+            if (c.root.make_dir(full, mtime)) c.out.dirs++;
             walk(c, extent, data_len, child_rel, depth + 1);
             c.dir_stack.erase(extent);
         } else {
@@ -181,7 +193,7 @@ void walk(Ctx& c, uint32_t lba, uint32_t length, const std::string& rel, size_t 
                 if (!b) { c.truncated = true; o += rl; continue; }
                 data.assign(b->begin(), b->end());
             }
-            if (c.root.write_file(full, data, 0644)) {
+            if (c.root.write_file(full, data, 0644, mtime)) {
                 c.out.files++;
                 c.out.bytes += data.size();
             } else {
@@ -226,6 +238,8 @@ bool extract_iso9660(const Reader& r, const Finding& f, SafeRoot& root, const st
     }
     Ctx c{r, base, *bs, root, subdir, out};
     walk(c, *root_lba, *root_len, "", 0);
+    if (auto rd = r.bytes(rr_off + 18, 7))
+        if (auto t = iso9660_short_time(rd->data())) root.set_time(subdir, *t);
     out.status = c.truncated ? "partial" : "ok";
     return true;
 }

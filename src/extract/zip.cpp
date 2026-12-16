@@ -60,7 +60,7 @@ void apply_zip64(const Reader& r, uint64_t extra_off, uint16_t extra_len, uint64
 
 // Entry modification time. Prefers a UTC timestamp from an extra field (Info-ZIP
 // extended timestamp 0x5455, then NTFS 0x000a, then old Info-ZIP Unix 0x5855)
-// over the DOS date/time in the header, which is zone-less local time.
+// over the DOS date/time in the header, which is zone-less (read as UTC).
 std::optional<FileTime> entry_mtime(const Reader& r, uint64_t extra_off, uint16_t extra_len,
                                     uint16_t dos_time, uint16_t dos_date) {
     std::optional<FileTime> ntfs, unix_old;

@@ -17,6 +17,7 @@
 #include "extract/ce_setup.hpp"
 #include "extract/decompress.hpp"
 #include "extract/lzx.hpp"
+#include "extract/filetime.hpp"
 #include "extract/safepath.hpp"
 
 namespace ft {
@@ -269,7 +270,8 @@ bool extract_cab(const Reader& r, const Finding& f, SafeRoot& root, const std::s
                 }
             }
 
-            if (!root.write_file(rel, data, 0644)) {
+            // CFFILE date/time are zone-less DOS fields, read as UTC like zip/FAT.
+            if (!root.write_file(rel, data, 0644, dos_to_filetime(cf.date, cf.time))) {
                 out.status = "error:write";
                 return true;
             }

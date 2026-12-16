@@ -42,6 +42,7 @@ constexpr size_t OH_NAME_MAX = 255;
 // name[256] ends at 266; the struct pads 2 bytes to 4-align the u32 fields, so
 // mode is at 268 (not 266). Verified empirically against mkyaffs2 output.
 constexpr size_t OH_MODE = 268;
+constexpr size_t OH_MTIME = 284;  // yst_mtime (u32 seconds)
 constexpr size_t OH_FILESIZE = 292;
 constexpr size_t OH_ALIAS = 300;
 constexpr size_t OH_ALIAS_MAX = 159;
@@ -59,6 +60,7 @@ struct Object {
     uint32_t parent = 0;
     uint32_t mode = 0;
     uint64_t size = 0;
+    std::optional<FileTime> mtime;
     std::string name;
     std::string alias;  // symlink target
     bool seen = false;
@@ -155,12 +157,15 @@ void scan_chunks(Ctx& c) {
             auto type = u32(c.r, chunk + OH_TYPE);
             auto parent = u32(c.r, chunk + OH_PARENT);
             auto mode = u32(c.r, chunk + OH_MODE);
+            auto mtime = u32(c.r, chunk + OH_MTIME);
             if (!type || !parent || *type < 1 || *type > 5) continue;
             Object& o = c.objs[oid];
             o.seen = true;  // later header wins (newest)
             o.type = *type;
             o.parent = *parent;
             o.mode = mode.value_or(0);
+            o.mtime.reset();
+            if (mtime) o.mtime = FileTime{static_cast<int64_t>(*mtime), 0};
             o.name = read_str(c.r, chunk + OH_NAME, OH_NAME_MAX);
             if (*type == TYPE_FILE) {
                 auto sz = u32(c.r, chunk + OH_FILESIZE);
@@ -214,14 +219,14 @@ void walk(Ctx& c, uint32_t parent, const std::string& rel, size_t depth) {
             const std::string child_rel = rel.empty() ? o.name : rel + "/" + o.name;
             const std::string full = c.subdir + "/" + child_rel;
             if (o.type == TYPE_DIR) {
-                if (c.root.make_dir(full)) c.out.dirs++;
+                if (c.root.make_dir(full, o.mtime)) c.out.dirs++;
                 walk(c, id, child_rel, depth + 1);
             } else if (o.type == TYPE_SYMLINK) {
-                if (!o.alias.empty() && c.root.make_symlink(full, o.alias)) c.out.symlinks++;
+                if (!o.alias.empty() && c.root.make_symlink(full, o.alias, o.mtime)) c.out.symlinks++;
             } else if (o.type == TYPE_FILE) {
                 std::vector<uint8_t> data;
                 build_file(c, o, data);
-                if (c.root.write_file(full, data, o.mode & 0777)) {
+                if (c.root.write_file(full, data, o.mode & 0777, o.mtime)) {
                     c.out.files++;
                     c.out.bytes += data.size();
                 } else {
