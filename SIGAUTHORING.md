@@ -96,8 +96,9 @@ size = "ih_size + 64"
   (e.g. `uimage` on header-CRC failure) sets the size to 0 so a bogus length
   can't mask unrelated data behind it.
 - `size_clamp = true` lets a declared size larger than the remaining data be
-  clamped instead of dropped; `coalesce = true` merges adjacent same-type
-  matches (see `src/signature.hpp` for the precise behaviour).
+  clamped instead of dropped. `coalesce = true` merges same-type matches up to
+  512 KiB apart within a partition. A different coalescing type starts a new
+  region, except that interleaved UBI and UBIFS matches share one region.
 
 ## Endianness
 

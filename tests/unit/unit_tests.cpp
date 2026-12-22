@@ -151,7 +151,7 @@ static void test_resolve() {
         CHECK(out.size() == 2);
         CHECK(out[0].size == 64);  // inferred to next offset
     }
-    // Coalesce: adjacent same-set findings merge into one region.
+    // Coalesce: adjacent nodes of the same type merge into one region.
     {
         std::set<std::string> co = {"jffs2"};
         std::vector<ft::Finding> in = {mk(0, 50, Confidence::Structural, "jffs2"),
@@ -159,6 +159,52 @@ static void test_resolve() {
         auto out = ft::resolve(in, 100, co);
         CHECK(out.size() == 1);
         CHECK(out[0].size == 100 && out[0].coalesced_count == 2);
+    }
+    // A different coalescing format closes the run, even if the first type
+    // resumes immediately after it. Keep both entries of the archive together.
+    {
+        auto out = ft::resolve({mk(0, 0, Confidence::Structural, "jffs2"),
+                                mk(64, 32, Confidence::Structural, "cpio", "archive"),
+                                mk(96, 32, Confidence::Structural, "cpio", "archive"),
+                                mk(128, 0, Confidence::Structural, "jffs2")},
+                               192, {"jffs2", "cpio"});
+        CHECK(out.size() == 3 && out[0].type == "jffs2" && out[0].size == 64 &&
+              out[1].type == "cpio" && out[1].offset == 64 && out[1].size == 64 &&
+              out[1].coalesced_count == 2 && out[2].type == "jffs2" && out[2].offset == 128);
+    }
+    // UBI erase blocks and UBIFS nodes interleave. A small unrelated hit
+    // is retained without splitting the flash region.
+    {
+        auto out = ft::resolve({mk(0, 16, Confidence::Structural, "ubi"),
+                                mk(16, 16, Confidence::Structural, "ubifs"),
+                                mk(32, 16, Confidence::Structural, "png", "image"),
+                                mk(48, 16, Confidence::Structural, "ubi")},
+                               64, {"ubi", "ubifs"});
+        CHECK(out.size() == 2 && out[0].type == "ubi" && out[0].size == 64 &&
+              out[0].coalesced_count == 3 && out[1].type == "png" && out[1].offset == 32);
+    }
+    // The gap is measured from the end of the run, inclusive at 512 KiB.
+    {
+        constexpr size_t gap = 512 * 1024;
+        const size_t second = 16 + gap;
+        const size_t third = second + 16 + gap + 1;
+        auto out = ft::resolve({mk(0, 16, Confidence::Structural, "jffs2"),
+                                mk(second, 16, Confidence::Structural, "jffs2"),
+                                mk(third, 16, Confidence::Structural, "jffs2")},
+                               third + 16, {"jffs2"});
+        CHECK(out.size() == 2 && out[0].size == second + 16 && out[1].offset == third);
+    }
+    // A partition start closes the run whether a node lands on it or after padding.
+    {
+        auto table = mk(0, 16, Confidence::Verified, "gpt");
+        table.members.push_back({"a", 64, "", {}, 64});
+        table.members.push_back({"b", 64, "", {}, 128});
+        auto out = ft::resolve({table, mk(32, 16, Confidence::Structural, "jffs2"),
+                                mk(64, 16, Confidence::Structural, "jffs2"),
+                                mk(144, 16, Confidence::Structural, "jffs2")},
+                               192, {"jffs2"});
+        CHECK(out.size() == 4 && out[1].offset == 32 && out[2].offset == 64 &&
+              out[3].offset == 144);
     }
     // Coalesce carries diagnostics from merged-away findings (dedup by code): a
     // clean region followed by a data-only one must keep the no-oob warning.
