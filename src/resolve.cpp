@@ -21,6 +21,17 @@ Finding demote(Finding f) {
     return f;
 }
 
+bool can_coalesce(const Finding& run, const Finding& next) {
+    constexpr size_t COALESCE_GAP = 512 * 1024;
+    const size_t end = run.offset + run.size;
+    if (next.offset > end && next.offset - end > COALESCE_GAP) return false;
+
+    // UBIFS nodes can sit between the erase blocks of their enclosing UBI image.
+    return run.type == next.type ||
+           (run.type == "ubi" && next.type == "ubifs") ||
+           (run.type == "ubifs" && next.type == "ubi");
+}
+
 }  // namespace
 
 std::vector<Finding> resolve(std::vector<Finding> candidates, size_t file_size,
@@ -73,20 +84,19 @@ std::vector<Finding> resolve(std::vector<Finding> candidates, size_t file_size,
 
     if (coalesce_types.empty()) return kept;
 
-    // Coalesce runs of coalesce-flagged findings (jffs2 nodes, ubi erase-blocks,
-    // interleaved ubi/ubifs) into one region. The run BRIDGES intervening
-    // non-coalesce findings (an embedded cert, a small volume header) up to
-    // COALESCE_GAP, so a per-PEB flash filesystem does not fragment into
-    // hundreds of rows every time a node sits between two erase blocks. Non-
-    // coalesce findings are kept in place; a large one (a whole squashfs volume)
-    // exceeds the gap and naturally starts a fresh region after it.
-    constexpr size_t COALESCE_GAP = 512 * 1024;
+    // Keep one run open across small non-coalescing hits (e.g. embedded
+    // certificates). A different coalescing family or a partition start
+    // ends the run, even if the original type resumes a few bytes later.
+    auto boundary = part_starts.begin();
     std::vector<Finding> merged;
     int open = -1;  // index in `merged` of the current open coalesce region
     for (auto& f : kept) {
         if (coalesce_types.count(f.type)) {
-            if (open >= 0 &&
-                f.offset <= merged[open].offset + merged[open].size + COALESCE_GAP) {
+            while (boundary != part_starts.end() && *boundary <= f.offset) {
+                open = -1;
+                ++boundary;
+            }
+            if (open >= 0 && can_coalesce(merged[open], f)) {
                 Finding& m = merged[open];
                 size_t end = std::max(m.offset + m.size, f.offset + f.size);
                 m.size = end - m.offset;

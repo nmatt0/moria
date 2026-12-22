@@ -24,6 +24,7 @@ Layers (all always-on; the nodes are hand-built, no mkfs.jffs2 needed):
   4. big-endian     — layer 2 again on a BE image, exercising endian detection.
   5. corruption     — mangled node bytes must never crash (ASan is the oracle).
   6. real round-trip — mkfs.jffs2 image, byte-exact; self-skips if absent.
+  7. adjacent cpio: both regions must be identified and extracted in either order.
 
 Run: python3 tests/test_jffs2.py [path/to/moria]
 """
@@ -35,6 +36,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+
+from test_mtime import cpio_entry
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MORIA = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "..", "build", "moria")
@@ -212,6 +215,43 @@ def test_full(work):
     return _check_tree("full", entry, outdir, FULL_TREE, "ok")
 
 
+def test_adjacent_cpio(work, endian, variant):
+    payload = b"hello\n"
+    images = {
+        "jffs2": build(endian),
+        "cpio": (cpio_entry("hello.txt", 0o100644, 1577934245, payload) +
+                 cpio_entry("TRAILER!!!", 0, 0)),
+    }
+    trees = {"jffs2": FULL_TREE, "cpio": {"hello.txt": ("file", hashlib.sha256(payload).hexdigest())}}
+    failures = 0
+    for first, second in (("jffs2", "cpio"), ("cpio", "jffs2")):
+        label = f"{first}-{second}-{variant}"
+        img = os.path.join(work, f"{label}.img")
+        outdir = os.path.join(work, f"{label}.out")
+        with open(img, "wb") as f:
+            f.write(images[first])
+            f.write(images[second])
+        split = len(images[first])
+        expected = [(first, 0, split), (second, split, len(images[second]))]
+        doc = json.loads(subprocess.check_output([MORIA, "-j", img], timeout=60))
+        spans = [(f["type"], f["offset"], f["size"]) for f in doc["findings"]]
+        if spans != expected:
+            print(f"FAIL [{label}]: regions={spans}, want {expected}")
+            failures += 1
+
+        doc = json.loads(subprocess.check_output([MORIA, "-j", "-e", "-C", outdir, img], timeout=60))
+        roots = [e for e in doc["extraction"]["extracted"] if e["depth"] == 1]
+        locations = sorted((e["offset"], e["type"]) for e in roots)
+        if locations != [(0, first), (split, second)]:
+            print(f"FAIL [{label}]: extraction roots={locations}, expected {first}@0 and {second}@{split}")
+            failures += 1
+            continue
+        for entry in roots:
+            kind = entry["type"]
+            failures += _check_tree(f"{label}/{kind}", entry, outdir, trees[kind], "ok")
+    return failures
+
+
 def test_drop_dir_inode(work, endian="<", label="drop-dir-inode"):
     # subdir (ino 2) has no inode node; its dirents + children survive. The whole
     # subtree must be recovered byte-exact. Pre-#77 moria drops it entirely.
@@ -303,6 +343,8 @@ def main():
     with tempfile.TemporaryDirectory() as work:
         failures = 0
         failures += test_full(work)
+        failures += test_adjacent_cpio(work, "<", "le")
+        failures += test_adjacent_cpio(work, ">", "be")
         failures += test_drop_dir_inode(work)
         failures += test_drop_dir_inode(work, ">", "drop-dir-inode-be")
         failures += test_drop_file_inode(work)

@@ -12,9 +12,8 @@
 
 namespace ft {
 
-// `coalesce_types` names types whose consecutive same-type findings should be
-// merged into one region (per-node formats like jffs2/ubi that would otherwise
-// emit thousands of findings).
+// `coalesce_types` names per-node formats to merge within a partition.
+// Only like types share a run, except for interleaved UBI and UBIFS nodes.
 std::vector<Finding> resolve(std::vector<Finding> candidates, size_t file_size,
                              const std::set<std::string>& coalesce_types);
 
