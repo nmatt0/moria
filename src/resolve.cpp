@@ -59,7 +59,8 @@ std::vector<Finding> resolve(std::vector<Finding> candidates, size_t file_size,
             continue;
         }
         // Starts inside a region already owned by a confident, sized finding.
-        if (f.offset < owner_end && !part_starts.count(f.offset)) {
+        f.at_partition_start = part_starts.contains(f.offset);
+        if (f.offset < owner_end && !f.at_partition_start) {
             if (owner >= 0) kept[owner].also_matched.push_back(demote(f));
             continue;
         }
@@ -176,7 +177,8 @@ std::vector<Finding> suppress_interior_findings(std::vector<Finding> findings, b
     std::vector<Finding> out;
     out.reserve(n);
     for (size_t j = 0; j < n; ++j) {
-        if (drop[j]) {
+        // A stale extent can enclose an entire partition, not just its start.
+        if (drop[j] && !findings[j].at_partition_start) {
             if (dropped) (*dropped)++;
             continue;
         }
