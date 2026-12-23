@@ -35,12 +35,11 @@ Emit JSON instead of the human-readable view (the default). Use this when a
 tool or model will parse the output.
 .TP
 .BR \-A ", " \-\-all
-Keep interior compressed streams. By default moria drops \fBcompression\fR-category
-findings (xz/gzip/lzo nodes) that fall inside a filesystem/container region \(em
-the internal data nodes of a UBI/UBIFS or similar per-node flash filesystem,
-which the filesystem extractor already recovers as real files. This applies to
-both identification and \fB\-\-extract\fR (so extraction does not emit hundreds of
-redundant single-node blobs). \fB\-A\fR restores them in both.
+Show findings inside filesystems, containers and archives. By default moria
+hides these findings from both identification and \fB\-\-extract\fR because
+the enclosing format's extractor handles them (for example, compressed data
+nodes in a UBIFS volume). Findings at partition starts remain visible even
+when a stale filesystem header claims the entire partition.
 .TP
 .BR \-E ", " \-\-entropy
 Entropy analysis (off by default). Adds the \fBunidentified_regions\fR list \(em byte

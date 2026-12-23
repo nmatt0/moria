@@ -168,6 +168,7 @@ std::vector<Finding> enrich_ubi_findings(const Reader& r, std::vector<Finding> f
     for (auto& f : fs) {
         int e = extent_of(f.offset);
         if (e < 0) { out.push_back(std::move(f)); continue; }
+        if (f.offset == ubis[e].start) ubifind[e].at_partition_start = f.at_partition_start;
         if (f.category != "crypto") continue;
         uint32_t vid = ubis[e].volume_at(f.offset);
         auto it = vol_member[e].find(vid);

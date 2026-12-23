@@ -27,10 +27,10 @@ std::vector<Finding> resolve(std::vector<Finding> candidates, size_t file_size,
 std::vector<std::pair<size_t, size_t>> container_regions(const std::vector<Finding>& findings,
                                                          size_t gap = 512 * 1024);
 
-// Suppression of interior findings. Any finding strictly enclosed by a
-// filesystem/container finding is interior noise: the container's own extractor
-// owns everything inside it, so those leaked hits must not appear as peer
-// top-level findings or drive redundant/failed extractions. This covers a flash
+// Suppress findings strictly enclosed by a filesystem, container or archive,
+// except at partition starts identified by resolve(). The enclosing extractor
+// owns ordinary interior hits, so they must not appear as peer top-level
+// findings or drive redundant/failed extractions. This covers a flash
 // filesystem's compressed data nodes (UBI/UBIFS xz/gzip/lzo), an android_boot's
 // kernel/ramdisk, and the spurious xz/elf/zip magic hits that land inside
 // compressed data. Strict containment never drops the enclosing container.

@@ -143,6 +143,22 @@ static void test_resolve() {
         CHECK(out.size() == 1 && out[0].type == "outer");
         CHECK(out[0].also_matched.size() == 1 && out[0].also_matched[0].type == "inner");
     }
+    // A stale extent covers two whole partitions. Only the intervening hit
+    // counts as hidden, even when the last partition ends at the stale end.
+    {
+        auto table = mk(0, 16, Confidence::Verified, "gpt", "container");
+        table.members.push_back({"a", 64, "", {}, 64});
+        table.members.push_back({"b", 64, "", {}, 128});
+        auto resolved = ft::resolve({table, mk(32, 160, Confidence::Consistent, "ext"),
+                                     mk(64, 16, Confidence::Consistent, "romfs"),
+                                     mk(80, 16, Confidence::Structural, "gzip", "compression"),
+                                     mk(128, 64, Confidence::Consistent, "ext")}, 192, none);
+        size_t dropped = 0;
+        auto out = ft::suppress_interior_findings(resolved, false, &dropped);
+        CHECK(dropped == 1 && out.size() == 4 && out[2].offset == 64 && out[3].offset == 128);
+        out = ft::suppress_interior_findings(std::move(resolved), true, &dropped);
+        CHECK(dropped == 0 && out.size() == 5 && out[3].type == "gzip");
+    }
     // Size inference: unknown-size finding runs to the next finding.
     {
         std::vector<ft::Finding> in = {mk(0, 0, Confidence::Structural, "a"),

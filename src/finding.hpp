@@ -107,6 +107,10 @@ struct Finding {
     std::vector<Member> members;
     bool members_truncated = false;
 
+    // Resolution marks exact partition starts so later filtering can distinguish
+    // them from interior matches inside a stale filesystem extent.
+    bool at_partition_start = false;
+
     // Populated by conflict resolution (M2): signatures suppressed at this offset.
     std::vector<Finding> also_matched;
 
